@@ -5,13 +5,17 @@
 //! Bake an image: boot a one-node builder, run the in-guest agent's install
 //! role, and capture its disk as a registered falcon base image.
 //!
-//! `image create` and `image create-frr` both build through here.
+//! `image create` and `image create-frr` both build through here. Everything
+//! host-side (the builder's falcon dir, cargo-bays, download caches) lives
+//! under `image-build/` in the anchored workdir, never in voxel's source tree.
 
 use crate::isolated_external;
+use crate::zfs::{self, Dataset};
 use anyhow::{Context, Result, bail};
 use camino::{Utf8Path, Utf8PathBuf};
 use libfalcon::{Runner, unit::gb};
 use std::process::Command;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 /// The builder node name, which fixes the falcon workdir layout
@@ -19,9 +23,11 @@ use std::time::Duration;
 const NODE: &str = "vbuild";
 /// The builder's falcon deployment name.
 const DEPLOY: &str = "voxel_build";
+/// Falcon base image for the illumos images (builder and voxel-cp).
+pub(crate) const HELIOS_BASE: &str = "helios-3.1";
 
 pub(crate) struct BakeOpts<'a> {
-    /// Base image to boot: `helios-3.0` or `debian-13.2`.
+    /// Base image to boot: [`HELIOS_BASE`] or `debian-13.2`.
     pub base_image: &'a str,
     /// Agent install role (`cp` / `frr`).
     pub role: &'a str,
@@ -35,6 +41,8 @@ pub(crate) struct BakeOpts<'a> {
     pub cores: u8,
     /// How the builder reaches the package repos.
     pub network: &'a BuilderNetwork,
+    /// propolis-server to run the builder under. None uses falcon's own.
+    pub propolis_binary: Option<&'a str>,
 }
 
 /// How the builder reaches the package repos.
@@ -71,21 +79,91 @@ pub(crate) fn builder_network(
     })
 }
 
+/// Held while an image bake runs. Every bake uses the one falcon
+/// deployment `voxel_build` (its dataset and vnic are host-wide), and a bake
+/// clears a leftover one, so two at once would tear each other down.
+/// Re-entrant within the process: `builder build` holds it around the whole
+/// cp bake, `bake` included.
+pub(crate) struct BakeLock {
+    /// The locked file, held for its lifetime; None in a nested hold.
+    _file: Option<std::fs::File>,
+}
+
+static BAKE_DEPTH: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+impl Drop for BakeLock {
+    fn drop(&mut self) {
+        BAKE_DEPTH.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+pub(crate) fn bake_lock() -> Result<BakeLock> {
+    use std::os::fd::AsRawFd;
+    const PATH: &str = "/var/run/voxel-image-build.lock";
+    let depth = BAKE_DEPTH.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    if depth > 0 {
+        return Ok(BakeLock { _file: None });
+    }
+    // Built before anything can fail, so an early return still drops it and
+    // undoes the depth count.
+    let mut lock = BakeLock { _file: None };
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(PATH)
+        .with_context(|| format!("open {PATH}"))?;
+    let fd = file.as_raw_fd();
+    // SAFETY: flock(3C) on an fd owned by `file`, which outlives the call.
+    if unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        eprintln!("[voxel] another image bake is running; waiting for it");
+        // SAFETY: as above.
+        if unsafe { libc::flock(fd, libc::LOCK_EX) } != 0 {
+            bail!("lock {PATH}: {}", std::io::Error::last_os_error());
+        }
+    }
+    lock._file = Some(file);
+    Ok(lock)
+}
+
 /// Bring up the builder, install, quiesce, capture, tear down.
 pub(crate) async fn bake(o: BakeOpts<'_>) -> Result<()> {
     if !o.cargo_bay.exists() {
         bail!("cargo-bay {} not found", o.cargo_bay);
+    }
+    let _lock = bake_lock()?;
+
+    // Replacing an image destroys it at the end, which zfs refuses while
+    // clones of it exist (a builder disk, or a rack's nodes). Find out now,
+    // not after the whole build.
+    let image = Dataset::new(format!("{}/img/{}", o.dataset, o.image_name))?;
+    let clones = zfs::dependent_clones(&image)?;
+    if !clones.is_empty() {
+        bail!(
+            "cannot replace {}: it has dependent clones ({}). Remove them \
+             first (`voxel builder down <sha> --destroy` for a builder disk, \
+             `voxel destroy` for a rack), or build under a new name",
+            image.as_str(),
+            clones.join(", ")
+        );
     }
 
     stage_builder_net(o.cargo_bay, o.network.static_address.as_deref())?;
 
     // The builder must not share a falcon workspace with a running rack:
     // teardown removes `.falcon/`, which holds the rack's pid files.
-    let workspace = repo_root()?.join("voxel-image");
+    let workspace = build_root()?;
     std::env::set_current_dir(&workspace)
         .with_context(|| format!("cd {workspace}"))?;
+    if clear_stale_builder(o.dataset, &workspace)? {
+        eprintln!("[voxel] leftover builder cleared");
+    }
 
     let mut d = Runner::new(DEPLOY);
+    if let Some(bin) = o.propolis_binary {
+        d.set_propolis_binary(Some(bin.to_string()));
+    }
     let node = d.node(NODE, o.base_image, o.cores, gb(o.mem_gb));
     d.reserve(node, o.disk_gb as usize);
 
@@ -189,55 +267,18 @@ pub(crate) async fn bake(o: BakeOpts<'_>) -> Result<()> {
     Ok(())
 }
 
-/// The musl target the Debian router guest needs. Static, so the router gets one
-/// self-contained binary with no glibc or dynamic-linking dependency.
-const FRR_TARGET: &str = "x86_64-unknown-linux-musl";
-
-/// Build a `voxel-frr` router image: cross-compile the agent for the Debian
-/// guest on the host (voxel's last host toolchain dependency), stage it, bake.
+/// Build a `voxel-frr` router image: stage the prebuilt static agent for the
+/// Debian guest, then bake.
 pub(crate) async fn create_frr(
     version: &str,
     dataset: &str,
     external: Option<&voxel_config::External>,
+    propolis_binary: Option<&str>,
 ) -> Result<()> {
-    let root = repo_root()?;
     let network = builder_network(external)?;
     let image_name = format!("voxel-frr-{version}");
-    let cargo_bay = root.join("voxel-image/cargo-bay/vbuild-frr");
-
-    eprintln!("[voxel] cross-compiling voxel-init for {FRR_TARGET} (static)");
-    // Best-effort: already-installed targets exit nonzero on some rustup versions.
-    let _ = Command::new(toolchain_bin("rustup"))
-        .args(["target", "add", FRR_TARGET])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status();
-    let built = Command::new(toolchain_bin("cargo"))
-        .current_dir(&root)
-        .args([
-            "build",
-            "-p",
-            "voxel-init",
-            "--release",
-            "--target",
-            FRR_TARGET,
-        ])
-        .env("RUSTFLAGS", "-C linker=rust-lld -C link-self-contained=yes")
-        .status()
-        .context("run cargo build -p voxel-init")?;
-    if !built.success() {
-        bail!("cross-compiling voxel-init for {FRR_TARGET} failed");
-    }
-
-    std::fs::create_dir_all(&cargo_bay)
-        .with_context(|| format!("mkdir {cargo_bay}"))?;
-    let agent_src =
-        root.join(format!("target/{FRR_TARGET}/release/voxel-init"));
-    let agent_dst = cargo_bay.join("voxel-init");
-    std::fs::copy(&agent_src, &agent_dst)
-        .with_context(|| format!("stage agent {agent_src}"))?;
-    // The 9p mount drops the exec bit in-guest anyway, but keep it host-side.
-    let _ = Command::new("chmod").args(["+x"]).arg(&agent_dst).status();
+    let cargo_bay = fresh_cargo_bay("vbuild-frr")?;
+    stage_agent(&ROUTER_INIT, &cargo_bay)?;
 
     bake(BakeOpts {
         base_image: "debian-13.2",
@@ -249,51 +290,163 @@ pub(crate) async fn create_frr(
         mem_gb: 16,
         cores: 8,
         network: &network,
+        propolis_binary,
     })
     .await?;
     println!("built image {image_name}");
     Ok(())
 }
 
-/// Resolve a rust toolchain binary: explicit override, then the rustup install
-/// (pfexec drops `~/.cargo/bin` from PATH), then PATH.
-pub(crate) fn toolchain_bin(name: &str) -> Utf8PathBuf {
-    if let Ok(p) = std::env::var(name.to_uppercase()) {
-        return Utf8PathBuf::from(p);
-    }
-    for home in
-        [std::env::var("HOME").ok(), Some("/root".into())].into_iter().flatten()
-    {
-        let candidate = Utf8PathBuf::from(home).join(".cargo/bin").join(name);
-        if candidate.exists() {
-            return candidate;
-        }
-    }
-    Utf8PathBuf::from(name)
+/// Build a `voxel-builder` image: a Helios guest with git, rustup, omicron's
+/// builder prerequisites and `omicron_rev` checked out under /work.
+pub(crate) async fn create_builder(
+    version: &str,
+    dataset: &str,
+    external: Option<&voxel_config::External>,
+    omicron_rev: &str,
+    propolis_binary: Option<&str>,
+) -> Result<()> {
+    let network = builder_network(external)?;
+    let image_name = format!("voxel-builder-{version}");
+    let cargo_bay = fresh_cargo_bay("vbuild-builder")?;
+    stage_agent(&SLED_INIT, &cargo_bay)?;
+    std::fs::write(cargo_bay.join("omicron-rev"), format!("{omicron_rev}\n"))
+        .with_context(|| format!("stage omicron-rev into {cargo_bay}"))?;
+
+    bake(BakeOpts {
+        base_image: HELIOS_BASE,
+        role: "builder",
+        cargo_bay: &cargo_bay,
+        image_name: &image_name,
+        dataset,
+        disk_gb: 100,
+        mem_gb: 16,
+        cores: 8,
+        network: &network,
+        propolis_binary,
+    })
+    .await?;
+    println!("built image {image_name}");
+    Ok(())
 }
 
-/// voxel's own source tree: `VOXEL_REPO_ROOT`, else next to the binary, else
-/// the cwd.
-pub(crate) fn repo_root() -> Result<Utf8PathBuf> {
-    if let Ok(root) = std::env::var("VOXEL_REPO_ROOT") {
-        return Ok(Utf8PathBuf::from(root));
+/// An empty staging dir. Root-owned leftovers from a pfexec run would fail
+/// every later write.
+pub(crate) fn fresh_dir(dir: Utf8PathBuf) -> Result<Utf8PathBuf> {
+    if dir.exists() {
+        std::fs::remove_dir_all(&dir).with_context(|| {
+            format!("clear {dir} (owned by another user? remove it with pfexec rm -rf)")
+        })?;
     }
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(dir) = exe.parent()
-        && let Ok(candidate) = Utf8PathBuf::try_from(dir.join("../.."))
-        && candidate.join("voxel-image").exists()
-    {
-        return Ok(candidate);
+    std::fs::create_dir_all(&dir).with_context(|| format!("mkdir {dir}"))?;
+    Ok(dir)
+}
+
+/// An empty `image-build/cargo-bay/<name>`.
+pub(crate) fn fresh_cargo_bay(name: &str) -> Result<Utf8PathBuf> {
+    fresh_dir(build_root()?.join("cargo-bay").join(name))
+}
+
+/// Copy a prebuilt agent into the cargo-bay as `voxel-init`, executable.
+pub(crate) fn stage_agent(
+    agent: &Prebuilt,
+    cargo_bay: &Utf8Path,
+) -> Result<()> {
+    let src = find_voxel_init(agent)?;
+    eprintln!("[voxel] staging voxel-init from {src}");
+    let dst = cargo_bay.join("voxel-init");
+    std::fs::copy(&src, &dst)
+        .with_context(|| format!("stage {src} into the cargo-bay"))?;
+    let _ = Command::new("chmod").arg("+x").arg(&dst).status();
+    Ok(())
+}
+
+/// A prebuilt in-guest agent and where to look for it.
+pub(crate) struct Prebuilt {
+    /// Which image it goes into, for messages.
+    pub role: &'static str,
+    /// Environment variable naming the binary outright.
+    pub env: &'static str,
+    /// Paths relative to the voxel binary, tried in order.
+    pub candidates: &'static [&'static str],
+    /// The cargo command that produces it from a source checkout.
+    pub build: &'static str,
+}
+
+/// The native illumos agent for the sled image. A workspace build puts it
+/// next to voxel: the baked agent is always the launching binary's era.
+pub(crate) const SLED_INIT: Prebuilt = Prebuilt {
+    role: "sled image",
+    env: "VOXEL_INIT",
+    candidates: &["voxel-init"],
+    build: "cargo build --release -p voxel-init",
+};
+
+/// The static musl agent for the Debian router image. CI publishes it as
+/// `voxel-init-linux`; a source checkout cross-compiles it on the host.
+pub(crate) const ROUTER_INIT: Prebuilt = Prebuilt {
+    role: "router image",
+    env: "VOXEL_INIT_LINUX",
+    candidates: &[
+        "voxel-init-linux",
+        "../x86_64-unknown-linux-musl/release/voxel-init",
+    ],
+    build: "RUSTFLAGS='-C linker=rust-lld -C link-self-contained=yes' \
+            cargo build --release -p voxel-init --target x86_64-unknown-linux-musl",
+};
+
+/// Locate a prebuilt agent: the environment override, then next to the voxel
+/// binary as the CI bundle lays it out, then cargo's own target layout.
+pub(crate) fn find_voxel_init(agent: &Prebuilt) -> Result<Utf8PathBuf> {
+    if let Ok(p) = std::env::var(agent.env) {
+        let p = Utf8PathBuf::from(p);
+        if !p.exists() {
+            bail!("${}={p} does not exist", agent.env);
+        }
+        return Ok(p);
     }
-    if Utf8Path::new("voxel-image").exists() {
-        return Ok(Utf8PathBuf::from("."));
+    let exe = std::env::current_exe().context("resolve the voxel binary")?;
+    let dir = exe.parent().context("the voxel binary has a parent dir")?;
+    for rel in agent.candidates {
+        let candidate = dir.join(rel);
+        if candidate.exists() {
+            return Utf8PathBuf::try_from(candidate)
+                .context("non-utf8 voxel-init path");
+        }
     }
-    bail!("can't find voxel's source tree - set VOXEL_REPO_ROOT")
+    let tried: Vec<String> = agent
+        .candidates
+        .iter()
+        .map(|rel| dir.join(rel).display().to_string())
+        .collect();
+    bail!(
+        "no prebuilt voxel-init for the {} (looked for {}); build it with `{}` \
+         or point ${} at one",
+        agent.role,
+        tried.join(", "),
+        agent.build,
+        agent.env
+    )
+}
+
+/// The host-side image build workspace, `image-build/` under the anchored
+/// workdir. Fixed on first use: `bake` cds into it.
+pub(crate) fn build_root() -> Result<Utf8PathBuf> {
+    static ROOT: OnceLock<Utf8PathBuf> = OnceLock::new();
+    if let Some(root) = ROOT.get() {
+        return Ok(root.clone());
+    }
+    let cwd = std::env::current_dir().context("current dir")?;
+    let root = Utf8PathBuf::try_from(cwd)
+        .context("non-utf8 working directory")?
+        .join("image-build");
+    std::fs::create_dir_all(&root).with_context(|| format!("mkdir {root}"))?;
+    Ok(ROOT.get_or_init(|| root).clone())
 }
 
 /// Stage the builder's static address for an isolated-mode build, or clear a
 /// stale one. A leftover `builder-net` would override DHCP on a later LAN build.
-fn stage_builder_net(
+pub(crate) fn stage_builder_net(
     cargo_bay: &Utf8Path,
     explicit: Option<&str>,
 ) -> Result<()> {
@@ -312,6 +465,89 @@ fn stage_builder_net(
     Ok(())
 }
 
+/// `voxel image clean`: tear down a leftover image-build VM.
+pub(crate) fn clean(dataset: &str) -> Result<()> {
+    let workspace = build_root()?;
+    std::env::set_current_dir(&workspace)
+        .with_context(|| format!("cd {workspace}"))?;
+    if !clear_stale_builder(dataset, &workspace)? {
+        eprintln!("[voxel] no leftover image-build VM");
+    }
+    Ok(())
+}
+
+/// A bake killed before its teardown (SIGHUP from a dropped ssh session, say)
+/// leaves its propolis running and its disk at `topo/voxel_build`. The next
+/// bake would then talk to, or boot from, the old builder's half-done state,
+/// so clear all of it first.
+fn clear_stale_builder(dataset: &str, workspace: &Utf8Path) -> Result<bool> {
+    let topo = Dataset::new(format!("{dataset}/topo/{DEPLOY}"))?;
+    let vnic = format!("{DEPLOY}_{NODE}_vn_vnic0");
+    let orphans = workspace_propolis(workspace);
+    let have_vnic = Command::new("dladm")
+        .args(["show-vnic", &vnic])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    let have_pidfile = read_pidfile(falcon_dir(), NODE).is_some();
+    if orphans.is_empty() && !have_vnic && !have_pidfile && !zfs::exists(&topo)
+    {
+        return Ok(false);
+    }
+
+    eprintln!("[voxel] clearing a leftover builder from an interrupted run");
+    hyperstop(falcon_dir(), NODE);
+    for pid in &orphans {
+        eprintln!("[voxel] killing orphaned builder propolis (pid {pid})");
+        let _ = Command::new("pfexec").args(["kill", "-9", pid]).status();
+    }
+    // The zvol stays busy until the killed propolis is gone.
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !workspace_propolis(workspace).is_empty()
+        && std::time::Instant::now() < deadline
+    {
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    if have_vnic {
+        let _ = Command::new("pfexec")
+            .args(["dladm", "delete-vnic", &vnic])
+            .status();
+    }
+    zfs::destroy_dataset_if_present(&topo).with_context(|| {
+        format!(
+            "destroy the leftover builder disk {}; if it is busy, a \
+             propolis-server from the interrupted run may still be up \
+             (`pgrep -fl propolis-server`)",
+            topo.as_str()
+        )
+    })?;
+    Ok(true)
+}
+
+/// propolis-server processes running in the builder workspace. falcon starts
+/// them with that as their cwd, and a rack's nodes run from another workdir,
+/// so this finds the builder's even when its pidfile is gone.
+fn workspace_propolis(workspace: &Utf8Path) -> Vec<String> {
+    let want = std::fs::canonicalize(workspace).ok();
+    let Ok(out) =
+        Command::new("pgrep").args(["-x", "propolis-server"]).output()
+    else {
+        return Vec::new();
+    };
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|pid| !pid.is_empty())
+        .filter(|pid| {
+            let cwd = std::fs::read_link(format!("/proc/{pid}/path/cwd")).ok();
+            cwd.is_some() && cwd.as_deref() == want.as_deref()
+        })
+        .map(str::to_string)
+        .collect()
+}
+
 /// Clear the device-instance map (nodes booted from the image otherwise
 /// mis-bind vioif instances), then halt cleanly: propolis must flush the zvol.
 async fn quiesce(d: &Runner, node: libfalcon::NodeRef) {
@@ -322,35 +558,43 @@ async fn quiesce(d: &Runner, node: libfalcon::NodeRef) {
             "pkill -x devfsadmd 2>/dev/null; rm -f /etc/path_to_inst; sync; sync; (sleep 1; halt) &",
         )
         .await;
-    wait_for_propolis_exit(NODE, Duration::from_secs(25));
+    wait_for_propolis_exit(falcon_dir(), NODE, Duration::from_secs(25));
     eprintln!("[voxel] stopping hypervisor");
-    hyperstop(NODE);
+    hyperstop(falcon_dir(), NODE);
 }
 
-/// Give the halting guest time to flush. Propolis usually outlives the halt;
-/// reaching the timeout is the normal path and `hyperstop` follows either way.
-fn wait_for_propolis_exit(name: &str, timeout: Duration) {
-    let Some(pid) = read_pidfile(name) else {
+/// Give the halting guest time to flush. Propolis outlives the halt but
+/// destroys the bhyve VM, so the VM's `/dev/vmm` node going away is the
+/// signal that the guest is down. Without one to watch (or if it never goes
+/// away) this waits out the timeout; `hyperstop` follows either way.
+pub(crate) fn wait_for_propolis_exit(
+    dir: &Utf8Path,
+    name: &str,
+    timeout: Duration,
+) {
+    if read_pidfile(dir, name).is_none() {
         return;
-    };
-    eprintln!("[voxel] flushing, up to {}s", timeout.as_secs());
+    }
+    let vmm = std::fs::read_to_string(dir.join(format!("{name}.uuid")))
+        .ok()
+        .map(|u| Utf8PathBuf::from(format!("/dev/vmm/{}", u.trim())))
+        .filter(|p| p.exists());
+    eprintln!(
+        "[voxel] waiting for the guest to halt, up to {}s",
+        timeout.as_secs()
+    );
     let deadline = std::time::Instant::now() + timeout;
     while std::time::Instant::now() < deadline {
-        // Signal 0 tests for existence without delivering anything.
-        let alive = Command::new("pfexec")
-            .args(["kill", "-0", &pid])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
-        if !alive {
+        if !propolis_alive(dir, name) {
+            return;
+        }
+        if vmm.as_ref().is_some_and(|p| !p.exists()) {
             return;
         }
         std::thread::sleep(Duration::from_secs(1));
     }
     eprintln!(
-        "[voxel] still running after {}s; forcing it down",
+        "[voxel] guest did not halt within {}s; stopping it",
         timeout.as_secs()
     );
 }
@@ -363,9 +607,8 @@ fn falcon_dir() -> &'static Utf8Path {
 
 /// Read a node's propolis pid. Anything but a plain number is rejected: a
 /// stray pidfile must not become a `kill` of something unrelated.
-fn read_pidfile(name: &str) -> Option<String> {
-    let raw = std::fs::read_to_string(falcon_dir().join(format!("{name}.pid")))
-        .ok()?;
+fn read_pidfile(dir: &Utf8Path, name: &str) -> Option<String> {
+    let raw = std::fs::read_to_string(dir.join(format!("{name}.pid"))).ok()?;
     let pid = raw.trim();
     if pid.is_empty() || !pid.chars().all(|c| c.is_ascii_digit()) {
         return None;
@@ -373,12 +616,26 @@ fn read_pidfile(name: &str) -> Option<String> {
     Some(pid.to_string())
 }
 
+/// Whether the node's propolis process from the pidfile is still running.
+pub(crate) fn propolis_alive(dir: &Utf8Path, name: &str) -> bool {
+    let Some(pid) = read_pidfile(dir, name) else {
+        return false;
+    };
+    // Signal 0 tests for existence without delivering anything.
+    Command::new("pfexec")
+        .args(["kill", "-0", &pid])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
 /// falcon's `hyperstop`, which is private to its CLI: SIGKILL the propolis
 /// process from the pidfile, then destroy the bhyve VM by instance uuid.
-fn hyperstop(name: &str) {
-    let dir = falcon_dir();
+pub(crate) fn hyperstop(dir: &Utf8Path, name: &str) {
     let pidfile = dir.join(format!("{name}.pid"));
-    if let Some(pid) = read_pidfile(name) {
+    if let Some(pid) = read_pidfile(dir, name) {
         let _ = Command::new("pfexec")
             .args(["kill", "-9", &pid])
             .stderr(std::process::Stdio::null())
@@ -411,130 +668,23 @@ fn capture(dataset: &str, image_name: &str) -> Result<()> {
     let image = Dataset::new(format!("{dataset}/img/{image_name}"))?;
     // Not `voxel-`-prefixed, so `image ls` never offers a half-streamed image.
     let staging = Dataset::new(format!("{dataset}/img/incoming-{image_name}"))?;
-    let replacing = exists(&image);
+    let replacing = zfs::exists(&image);
 
     if replacing {
         eprintln!("[voxel] overwriting voxel image {image_name}");
     }
     // Left behind by a capture that died mid-stream.
-    destroy_recursive_if_present(staging.as_str())?;
+    zfs::destroy_dataset_if_present(&staging)?;
     // Snapshot of the builder's own disk, which is torn down next.
-    destroy_recursive_if_present(&node.snapshot("base"))?;
+    zfs::destroy_snapshot_if_present(&node.snapshot("base"))?;
 
     eprintln!("[voxel] building temp image {}", staging.as_str());
-    snapshot(&node, "base")?;
-    send_recv(&node.snapshot("base"), &staging)?;
+    zfs::snapshot(&node, "base")?;
+    zfs::send_recv(&node.snapshot("base"), &staging)?;
 
     if replacing {
         eprintln!("[voxel] build complete, overwriting image {image_name}");
-        destroy_recursive_if_present(image.as_str())?;
+        zfs::destroy_dataset_if_present(&image)?;
     }
-    rename(&staging, &image)
-}
-
-fn exists(ds: &Dataset) -> bool {
-    zfs_exists(ds.as_str())
-}
-
-fn rename(from: &Dataset, to: &Dataset) -> Result<()> {
-    let status = Command::new("pfexec")
-        .args(["zfs", "rename", from.as_str(), to.as_str()])
-        .status()
-        .with_context(|| {
-            format!("run zfs rename {} {}", from.as_str(), to.as_str())
-        })?;
-    if !status.success() {
-        bail!("zfs rename {} -> {} failed", from.as_str(), to.as_str());
-    }
-    Ok(())
-}
-
-/// A zfs dataset voxel may operate on, validated on construction. These names
-/// feed `pfexec zfs destroy -r`; a truncated one would widen to the parent.
-struct Dataset(String);
-
-impl Dataset {
-    fn new(path: String) -> Result<Self> {
-        let components: Vec<&str> = path.split('/').collect();
-        if components.len() < 3
-            || components.iter().any(|c| c.is_empty())
-            || path.contains(|c: char| c.is_whitespace())
-            || path.contains('@')
-        {
-            bail!(
-                "refusing to operate on zfs dataset {path:?}: expected a \
-                 <pool>/<...>/<name> path with no empty components"
-            );
-        }
-        Ok(Self(path))
-    }
-
-    fn as_str(&self) -> &str {
-        &self.0
-    }
-
-    fn snapshot(&self, name: &str) -> String {
-        format!("{}@{name}", self.0)
-    }
-}
-
-/// `zfs destroy -r`, skipped when the target is absent. Absence is checked up
-/// front because zfs words it differently for datasets and snapshots.
-fn destroy_recursive_if_present(target: &str) -> Result<()> {
-    if !zfs_exists(target) {
-        return Ok(());
-    }
-    let out = Command::new("pfexec")
-        .args(["zfs", "destroy", "-r", target])
-        .output()
-        .with_context(|| format!("run zfs destroy -r {target}"))?;
-    if !out.status.success() {
-        bail!(
-            "zfs destroy -r {target} failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
-    }
-    Ok(())
-}
-
-/// Whether a dataset or snapshot is present.
-fn zfs_exists(name: &str) -> bool {
-    Command::new("zfs")
-        .args(["list", "-H", "-o", "name", name])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
-}
-
-fn snapshot(ds: &Dataset, name: &str) -> Result<()> {
-    let snap = ds.snapshot(name);
-    let status = Command::new("pfexec")
-        .args(["zfs", "snapshot", &snap])
-        .status()
-        .with_context(|| format!("run zfs snapshot {snap}"))?;
-    if !status.success() {
-        bail!("zfs snapshot {snap} failed");
-    }
-    Ok(())
-}
-
-/// Stream a snapshot into a new dataset with a full send. The result carries
-/// no dependency on the base it was cloned from.
-fn send_recv(from_snapshot: &str, to: &Dataset) -> Result<()> {
-    let send = Command::new("pfexec")
-        .args(["zfs", "send", from_snapshot])
-        .stdout(std::process::Stdio::piped())
-        .spawn()
-        .context("spawn zfs send")?;
-    let recv = Command::new("pfexec")
-        .args(["zfs", "recv", to.as_str()])
-        .stdin(send.stdout.ok_or_else(|| anyhow::anyhow!("zfs send stdout"))?)
-        .status()
-        .context("run zfs recv")?;
-    if !recv.success() {
-        bail!("zfs send {from_snapshot} | zfs recv {} failed", to.as_str());
-    }
-    Ok(())
+    zfs::rename(&staging, &image)
 }

@@ -9,8 +9,13 @@
 #:   "/out/voxel.sha256.txt",
 #:   "/out/voxel-init",
 #:   "/out/voxel-init.sha256.txt",
+#:   "/out/voxel-init-linux",
+#:   "/out/voxel-init-linux.sha256.txt",
 #:   "/out/sp-emu",
 #:   "/out/sp-emu.sha256.txt",
+#:   "/out/voxel.tar.gz",
+#:   "/out/voxel.tar.gz.sha256.txt",
+#:   "/out/voxel-up.sh",
 #: ]
 #:
 #: [[publish]]
@@ -35,6 +40,16 @@
 #:
 #: [[publish]]
 #: series = "release"
+#: name = "voxel-init-linux"
+#: from_output = "/out/voxel-init-linux"
+#:
+#: [[publish]]
+#: series = "release"
+#: name = "voxel-init-linux.sha256.txt"
+#: from_output = "/out/voxel-init-linux.sha256.txt"
+#:
+#: [[publish]]
+#: series = "release"
 #: name = "sp-emu"
 #: from_output = "/out/sp-emu"
 #:
@@ -42,6 +57,21 @@
 #: series = "release"
 #: name = "sp-emu.sha256.txt"
 #: from_output = "/out/sp-emu.sha256.txt"
+#:
+#: [[publish]]
+#: series = "release"
+#: name = "voxel.tar.gz"
+#: from_output = "/out/voxel.tar.gz"
+#:
+#: [[publish]]
+#: series = "release"
+#: name = "voxel.tar.gz.sha256.txt"
+#: from_output = "/out/voxel.tar.gz.sha256.txt"
+#:
+#: [[publish]]
+#: series = "release"
+#: name = "voxel-up.sh"
+#: from_output = "/out/voxel-up.sh"
 
 set -o errexit
 set -o pipefail
@@ -56,24 +86,9 @@ banner "test"
 cargo test
 cargo test --features voxel/tui
 
-banner "build"
-ptime -m cargo build --release
-
+# Everything published comes from `cargo xtask dist`, so a developer's
+# local archive and CI's are built the same way.
+banner "dist"
 pfexec mkdir -p /out
 pfexec chown "$USER" /out
-cp target/release/voxel target/release/voxel-init /out/
-
-# Re-export the sp-emu build this commit pins (pins.toml), verified against
-# its published digest, so one release directory carries the whole trio a
-# lab host needs.
-banner "sp-emu"
-rev=$(awk '/^\[sp-emu\]/{f=1;next} /^\[/{f=0} f && $1=="rev"{gsub(/"/,""); print $3}' pins.toml)
-url="https://buildomat.eng.oxide.computer/public/file/oxidecomputer/sp-emu/illumos/$rev"
-curl -sSfL --retry 5 -o /out/sp-emu "$url/sp-emu"
-curl -sSfL --retry 5 -o /out/sp-emu.sha256.txt "$url/sp-emu.sha256.txt"
-[[ "$(digest -a sha256 /out/sp-emu)" == "$(awk '{print $1}' /out/sp-emu.sha256.txt)" ]]
-
-banner "digests"
-for b in voxel voxel-init; do
-	digest -a sha256 "/out/$b" > "/out/$b.sha256.txt"
-done
+ptime -m cargo xtask dist --out-dir /out

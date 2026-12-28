@@ -21,11 +21,12 @@ use crate::net::{
     wait_external_reachable,
 };
 use crate::rss::watch_rss;
+use crate::ssh_keys::stage_ssh_pubkey;
 use crate::topo::{
     Topo, build_topo, is_tuf_image, reset_node_cargo_bay, stage_config,
     stage_sprockets,
 };
-use crate::{disks, image, sp_host};
+use crate::{disks, image, node, power, sp_host};
 
 #[derive(Clone, Copy)]
 pub(crate) struct LaunchOpts<'a> {
@@ -35,6 +36,8 @@ pub(crate) struct LaunchOpts<'a> {
     pub(crate) init_rss: bool,
     /// Firmware directory for the emulated fleet, overriding the image's own.
     pub(crate) sp_firmware: Option<&'a Utf8Path>,
+    /// Config path passed to the power service.
+    pub(crate) config_path: &'a Utf8Path,
 }
 
 /// Progress tag for a rack: rackN (1-based) with several racks, else single.
@@ -241,17 +244,28 @@ pub(crate) async fn cmd_launch(
     reset_node_cargo_bay(cfg)?;
     stage_config(cfg, opts.emu, opts.init_rss, opts.sp_firmware)?;
     stage_sprockets(cfg)?;
+    stage_ssh_pubkey(cfg)?;
     // The switch zones' MGS dials the host fleet, so it exists before any node boots.
     if opts.emu {
         sp_host::up_all(cfg, opts.emu)?;
     }
-    disks::create_zvols(&image::falcon_dataset(), name, &sleds)
-        .context("creating sled disks")?;
-
     // A failed all-VMs-at-once boot (falcon's cargo-bay mount times out under
     // the RAM spike) is torn down and retried from a fresh topology.
     let mut attempt = 1;
     let topo = loop {
+        let stale = leftover_datasets(name);
+        if let Some(first) = stale.first() {
+            bail!(
+                "{} datasets of an earlier {name} deployment still exist \
+                 (first: {first}). \
+                 Run `voxel destroy` and ensure that it removes them.",
+                stale.len()
+            );
+        }
+        // Create the zvols on each loop iteration, since teardown's zfs destroy
+        // -r of the topo dataset removes them.
+        disks::create_zvols(&image::falcon_dataset(), name, &sleds)
+            .context("creating sled disks")?;
         let mut topo = build_topo(cfg, name)?;
         match topo.runner.launch().await {
             Ok(()) => break topo,
@@ -267,6 +281,14 @@ pub(crate) async fn cmd_launch(
             Err(e) => bail!("launch failed after {attempt} attempts: {e}"),
         }
     };
+
+    // Capture each sled's instance and start the power service.
+    if opts.emu {
+        let nodes: Vec<String> =
+            topo.sleds.iter().map(|(s, _)| s.name.clone()).collect();
+        node::capture_missing(&nodes).await;
+        power::up_all(cfg, name, opts.config_path)?;
+    }
     let d = &topo.runner;
 
     // Routers first: the racks' uplink BGP needs the transit up.
@@ -359,6 +381,7 @@ pub(crate) async fn cmd_launch(
         }
     }
 
+    crate::net::print_endpoints(cfg);
     Ok(())
 }
 
@@ -403,8 +426,17 @@ fn reap_orphan_propolis(name: &str, log: &Logger) -> usize {
     reaped
 }
 
+/// Datasets present under a deployment's falcon topo dataset. Required
+/// check due to `zfs -p` default reuse logic.
+fn leftover_datasets(name: &str) -> Vec<String> {
+    let topo_ds = format!("{}/topo/{name}", image::falcon_dataset());
+    probe_out("zfs", &["list", "-H", "-o", "name", "-r", &topo_ds])
+        .map(|out| out.lines().map(str::to_string).collect())
+        .unwrap_or_default()
+}
+
 /// Tear down a deployment: reap orphan propolis, run falcon's destroy, then wipe
-/// the node disks so the next launch boots clean even when destroy erred.
+/// the node disks and fail if any survive, so the next launch boots clean.
 fn teardown(runner: &Runner, name: &str) -> anyhow::Result<()> {
     if reap_orphan_propolis(name, &runner.log) > 0 {
         // Let the kernel release the freed VNIC and zvol handles.
@@ -413,6 +445,20 @@ fn teardown(runner: &Runner, name: &str) -> anyhow::Result<()> {
     let result = runner.destroy();
     let topo_ds = format!("{}/topo/{name}", image::falcon_dataset());
     let wipe = Command::new("zfs").args(["destroy", "-r", &topo_ds]).output();
+    // Neither falcon's destroy nor a zero exit proves the disks are gone.
+    let stale = leftover_datasets(name);
+    if let Some(first) = stale.first() {
+        let why = match &wipe {
+            Ok(o) => String::from_utf8_lossy(&o.stderr).trim().to_string(),
+            Err(e) => e.to_string(),
+        };
+        bail!(
+            "destroy left {} datasets under {topo_ds} (first: {first}): \
+             {why}; check for unexpected artifacts in \
+             `pgrep -fl propolis-server` and /dev/vmm, then destroy again",
+            stale.len()
+        );
+    }
     match (&result, wipe) {
         (Err(e), Ok(o)) if o.status.success() => {
             warn!(
@@ -426,7 +472,8 @@ fn teardown(runner: &Runner, name: &str) -> anyhow::Result<()> {
 }
 
 pub(crate) fn cmd_destroy(cfg: &VoxelConfig, name: &str) -> anyhow::Result<()> {
-    // Before teardown, so the fleet still goes away if falcon's destroy errors.
+    // Stop the power loop, then the fleet, before falcon's teardown.
+    power::down_all(cfg);
     sp_host::down_all(cfg);
     let topo = build_topo(cfg, name)?;
     teardown(&topo.runner, name)
@@ -484,5 +531,6 @@ pub(crate) async fn cmd_status(
         async move { watch_rss(d, *n, &addr, &tag, watch_cap, known_ip).await }
     });
     futures::future::join_all(watchers).await;
+    crate::net::print_endpoints(cfg);
     Ok(())
 }
