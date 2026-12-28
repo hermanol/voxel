@@ -12,7 +12,10 @@
 //! Same source builds for both guest OSes; the role picks the implementation at
 //! runtime, matching how `gimlet` / `router` already work.
 
-use crate::sys::{capture, note, replace_in_file, run, run_quiet, warn};
+use crate::sys::{
+    bring_up_network, builder_net, capture, note, replace_in_file, run,
+    run_quiet, sleep2, wait_for_dns, warn,
+};
 use anyhow::{Result, bail};
 use camino::Utf8Path;
 use indoc::indoc;
@@ -40,23 +43,13 @@ fn install_cp_omicron() -> Result<()> {
         ("XTASK_BIN", xtask.as_str()),
         ("XTASK_DOWNLOADER_BIN", xtask_dl.as_str()),
     ];
-    let mut attempt = 0;
-    while !crate::sys::run_env(
+    run_retrying(
         "./tools/install_runner_prerequisites.sh",
         &["-y"],
         &envs,
-    ) {
-        attempt += 1;
-        if attempt >= 5 {
-            bail!(
-                "install_runner_prerequisites failed after {attempt} attempts"
-            );
-        }
-        note(format!(
-            "prerequisites attempt {attempt} failed; retrying in 20s"
-        ));
-        std::thread::sleep(std::time::Duration::from_secs(20));
-    }
+        5,
+        20,
+    )?;
 
     note("unpacking control-plane zone artifacts into /opt/oxide ...");
     if !crate::sys::run_env("./omicron-package", &["--force", "unpack"], &envs)
@@ -102,67 +95,11 @@ fn install_cp_omicron() -> Result<()> {
     Ok(())
 }
 
-/// TUF image bake: zones and GZ software are prestaged repo files (cargo-bay
-/// zones/ + gz/); no omicron tooling exists or is baked. Launch detects
-/// /opt/oxide/.voxel-tuf and replaces `xtask virtual-hardware` and
-/// `omicron-package activate` natively.
-fn install_cp_tuf() -> Result<()> {
-    // The prerequisites script resolves sibling tools relative to itself;
-    // stage the whole staged tools dir.
-    let src_tools = format!("{CARGO_BAY}/tools");
-    fs::create_dir_all("/tmp/tools").ok();
-    for e in Utf8Path::new(&src_tools)
-        .read_dir_utf8()
-        .map_err(|e| anyhow::anyhow!("read {src_tools}: {e}"))?
-    {
-        let e = e.map_err(|e| anyhow::anyhow!("read {src_tools}: {e}"))?;
-        let name = e.file_name();
-        fs::copy(e.path(), format!("/tmp/tools/{name}"))
-            .map_err(|e| anyhow::anyhow!("stage tools/{name}: {e}"))?;
-    }
-    run_quiet("sh", &["-c", "chmod +x /tmp/tools/*.sh"]);
-    // The script's one xtask use is `download softnpu`, which only matters in
-    // softnpu zone mode; voxel runs propolis mode. Satisfy the hook with true.
-    let envs = [("XTASK_BIN", "/usr/bin/true")];
-    let mut attempt = 0;
-    while !crate::sys::run_env(
-        "/tmp/tools/install_runner_prerequisites.sh",
-        &["-y"],
-        &envs,
-    ) {
-        attempt += 1;
-        if attempt >= 5 {
-            bail!(
-                "install_runner_prerequisites failed after {attempt} attempts"
-            );
-        }
-        note(format!(
-            "prerequisites attempt {attempt} failed; retrying in 20s"
-        ));
-        std::thread::sleep(std::time::Duration::from_secs(20));
-    }
-
-    note("staging TUF control-plane zones into /opt/oxide ...");
-    let zones = format!("{CARGO_BAY}/zones");
-    let mut n = 0;
-    for e in Utf8Path::new(&zones)
-        .read_dir_utf8()
-        .map_err(|e| anyhow::anyhow!("read {zones}: {e}"))?
-    {
-        let e = e.map_err(|e| anyhow::anyhow!("read {zones}: {e}"))?;
-        let name = e.file_name();
-        fs::copy(e.path(), format!("/opt/oxide/{name}"))
-            .map_err(|e| anyhow::anyhow!("stage zone {name}: {e}"))?;
-        n += 1;
-    }
-    if n == 0 {
-        bail!("no zones staged in {zones}");
-    }
-    note(format!("staged {n} zone artifacts into /opt/oxide"));
-
-    note("staging global-zone software from the host phase 2 payload ...");
-    let gz = format!("{CARGO_BAY}/gz");
-    for e in Utf8Path::new(&gz)
+/// Stage global-zone software lifted from a host phase 2 payload (`gz`: its
+/// /opt/oxide entries plus sled-agent.xml) into /opt/oxide. Called by the bake
+/// and by `gimlet::boot`.
+pub fn stage_gz(gz: &str) -> Result<()> {
+    for e in Utf8Path::new(gz)
         .read_dir_utf8()
         .map_err(|e| anyhow::anyhow!("read {gz}: {e}"))?
     {
@@ -203,6 +140,60 @@ fn install_cp_tuf() -> Result<()> {
         "/opt/oxide/sled-agent/pkg/manifest.xml",
     )
     .map_err(|e| anyhow::anyhow!("stage sled-agent manifest: {e}"))?;
+    fs::remove_file("/opt/oxide/sled-agent/pkg/config-rss.toml").ok();
+    Ok(())
+}
+
+/// TUF image bake: zones and GZ software are prestaged repo files (cargo-bay
+/// zones/ + gz/); no omicron tooling exists or is baked. Launch detects
+/// /opt/oxide/.voxel-tuf and replaces `xtask virtual-hardware` and
+/// `omicron-package activate` natively.
+fn install_cp_tuf() -> Result<()> {
+    // The prerequisites script resolves sibling tools relative to itself;
+    // stage the whole staged tools dir.
+    let src_tools = format!("{CARGO_BAY}/tools");
+    fs::create_dir_all("/tmp/tools").ok();
+    for e in Utf8Path::new(&src_tools)
+        .read_dir_utf8()
+        .map_err(|e| anyhow::anyhow!("read {src_tools}: {e}"))?
+    {
+        let e = e.map_err(|e| anyhow::anyhow!("read {src_tools}: {e}"))?;
+        let name = e.file_name();
+        fs::copy(e.path(), format!("/tmp/tools/{name}"))
+            .map_err(|e| anyhow::anyhow!("stage tools/{name}: {e}"))?;
+    }
+    run_quiet("sh", &["-c", "chmod +x /tmp/tools/*.sh"]);
+    // The script's one xtask use is `download softnpu`, which only matters in
+    // softnpu zone mode; voxel runs propolis mode. Satisfy the hook with true.
+    let envs = [("XTASK_BIN", "/usr/bin/true")];
+    run_retrying(
+        "/tmp/tools/install_runner_prerequisites.sh",
+        &["-y"],
+        &envs,
+        5,
+        20,
+    )?;
+
+    note("staging TUF control-plane zones into /opt/oxide ...");
+    let zones = format!("{CARGO_BAY}/zones");
+    let mut n = 0;
+    for e in Utf8Path::new(&zones)
+        .read_dir_utf8()
+        .map_err(|e| anyhow::anyhow!("read {zones}: {e}"))?
+    {
+        let e = e.map_err(|e| anyhow::anyhow!("read {zones}: {e}"))?;
+        let name = e.file_name();
+        fs::copy(e.path(), format!("/opt/oxide/{name}"))
+            .map_err(|e| anyhow::anyhow!("stage zone {name}: {e}"))?;
+        n += 1;
+    }
+    if n == 0 {
+        bail!("no zones staged in {zones}");
+    }
+    note(format!("staged {n} zone artifacts into /opt/oxide"));
+
+    note("staging global-zone software from the host phase 2 payload ...");
+    stage_gz(&format!("{CARGO_BAY}/gz"))?;
 
     note("staging host boot image + phase 1 rom ...");
     let host = format!("{CARGO_BAY}/host");
@@ -222,27 +213,9 @@ fn install_cp_tuf() -> Result<()> {
     if n == 0 {
         bail!("no host artifacts staged in {host}");
     }
-    fs::remove_file("/opt/oxide/sled-agent/pkg/config-rss.toml").ok();
     fs::write("/opt/oxide/.voxel-tuf", "")
         .map_err(|e| anyhow::anyhow!("write /opt/oxide/.voxel-tuf: {e}"))?;
     Ok(())
-}
-
-/// The static address staged as `builder-net` when the host built this image on
-/// an isolated external segment (no DHCP server to lease from).
-struct BuilderNet {
-    cidr: String,
-    gateway: String,
-}
-
-/// Read `<cidr> <gateway>` from the cargo-bay. `None` when the host used the
-/// default LAN path and the builder just DHCPs.
-fn builder_net() -> Option<BuilderNet> {
-    let text = fs::read_to_string(format!("{CARGO_BAY}/builder-net")).ok()?;
-    let mut parts = text.split_whitespace();
-    let cidr = parts.next()?.to_string();
-    let gateway = parts.next()?.to_string();
-    Some(BuilderNet { cidr, gateway })
 }
 
 /// Copy the staged agent onto local disk and make it executable. The cargo-bay
@@ -307,80 +280,71 @@ const SWITCH_ENFORCER_MANIFEST: &str = r#"<?xml version="1.0"?>
 </service_bundle>
 "#;
 
-fn sleep2() {
-    std::thread::sleep(std::time::Duration::from_secs(2));
+/// SMF manifest for `gimlet::boot`. sled-agent's dependency on it is added at
+/// launch.
+const BOOT_MANIFEST: &str = r#"<?xml version="1.0"?>
+<!DOCTYPE service_bundle SYSTEM "/usr/share/lib/xml/dtd/service_bundle.dtd.1">
+<service_bundle type='manifest' name='voxel-boot'>
+  <service name='oxide/voxel-boot' type='service' version='1'>
+    <create_default_instance enabled='true'/>
+    <single_instance/>
+    <dependency name='fs-local' grouping='require_all' restart_on='none' type='service'>
+      <service_fmri value='svc:/system/filesystem/local:default'/>
+    </dependency>
+    <dependency name='network' grouping='require_all' restart_on='none' type='service'>
+      <service_fmri value='svc:/milestone/network:default'/>
+    </dependency>
+    <exec_method type='method' name='start'
+      exec='/opt/oxide/voxel-init gimlet-boot'
+      timeout_seconds='900'/>
+    <exec_method type='method' name='stop' exec=':true' timeout_seconds='60'/>
+    <property_group name='startd' type='framework'>
+      <propval name='duration' type='astring' value='transient'/>
+    </property_group>
+    <stability value='Unstable'/>
+    <template>
+      <common_name><loctext xml:lang='C'>voxel boot-time bring-up</loctext></common_name>
+    </template>
+  </service>
+</service_bundle>
+"#;
+
+/// Run a command, retrying `attempts` times `delay_secs` apart. The
+/// prerequisites scripts fail transiently on the pkg lock and on fetches.
+fn run_retrying(
+    cmd: &str,
+    args: &[&str],
+    envs: &[(&str, &str)],
+    attempts: u32,
+    delay_secs: u64,
+) -> Result<()> {
+    let mut attempt = 0;
+    while !crate::sys::run_env(cmd, args, envs) {
+        attempt += 1;
+        if attempt >= attempts {
+            bail!("{cmd} failed after {attempt} attempts");
+        }
+        note(format!(
+            "{cmd} attempt {attempt} failed; retrying in {delay_secs}s"
+        ));
+        std::thread::sleep(std::time::Duration::from_secs(delay_secs));
+    }
+    Ok(())
 }
 
-/// Helios control-plane image: install pinned deps, unpack the control-plane
-/// zone artifacts, bake what launch needs. Applies NO topology configuration -
-/// config-rss injection, sprockets keys, SMBIOS identity and RSS all happen at
-/// launch.
-///
-/// Deliberately NOT baked, kept ephemeral or per-launch: `xtask
-/// virtual-hardware create` (per-node emulated U.2/M.2), `scadm propolis
-/// load-program`, the rpool/dump zvol, and the emulated SP/RoT fleet. Flashing
-/// hubris images is a runtime concern, so `voxel launch --emu` stages the fleet
-/// on the host per launch from the image's firmware (or `--sp-firmware`).
-pub fn build_control_plane_image() -> Result<()> {
-    let version =
-        std::env::var("VOXEL_CP_VERSION").unwrap_or_else(|_| "unknown".into());
-
-    // --- networking: reach pkg.oxide.computer ---
-    // The builder has a single external NIC; find a vioif and address it.
-    let ext_if = std::env::var("EXT_IF")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            capture("dladm", &["show-phys", "-o", "link", "-p"]).and_then(|o| {
-                o.lines().find(|l| l.starts_with("vioif")).map(str::to_string)
-            })
-        })
-        .unwrap_or_else(|| "vioif0".into());
-    note(format!("using external interface {ext_if}"));
-    fs::write("/etc/resolv.conf", "nameserver 1.1.1.1\n")
-        .map_err(|e| anyhow::anyhow!("write /etc/resolv.conf: {e}"))?;
-
-    let addrobj = format!("{ext_if}/v4");
-    match builder_net() {
-        // Isolated mode: no DHCP server on the segment, use the staged address.
-        Some(net) => {
-            note(format!(
-                "static builder net: {} via {}",
-                net.cidr, net.gateway
-            ));
-            run(
-                "ipadm",
-                &["create-addr", "-T", "static", "-a", &net.cidr, &addrobj],
-            );
-            run("route", &["add", "default", &net.gateway]);
-        }
-        None => {
-            run("ipadm", &["create-addr", "-T", "dhcp", &addrobj]);
-            note("waiting for DHCP lease...");
-            for _ in 0..30 {
-                let leased = capture(
-                    "ipadm",
-                    &["show-addr", &addrobj, "-p", "-o", "addr"],
-                )
-                .is_some_and(|a| a.contains('/'));
-                if leased {
-                    break;
-                }
-                sleep2();
-            }
-        }
-    }
-    note("waiting for DNS...");
-    for _ in 0..15 {
-        if run_quiet("getent", &["hosts", "pkg.oxide.computer"]) {
-            break;
-        }
-        sleep2();
-    }
-
-    // --- pinned package deps (baked) ---
+/// pkg install, retried past the lock pkg holds after boot. Exit 4 means the
+/// packages were already current.
+fn pkg_install(pkgs: &[&str]) -> Result<()> {
     let mut attempt = 0;
-    while !run("pkg", &["install", "tofino", "looker", "htop", "jq"]) {
+    loop {
+        let status = std::process::Command::new("pkg")
+            .arg("install")
+            .args(pkgs)
+            .status()
+            .map_err(|e| anyhow::anyhow!("run pkg install: {e}"))?;
+        if matches!(status.code(), Some(0) | Some(4)) {
+            return Ok(());
+        }
         attempt += 1;
         if attempt >= 25 {
             bail!("pkg install failed after {attempt} attempts");
@@ -388,6 +352,22 @@ pub fn build_control_plane_image() -> Result<()> {
         note(format!("pkg install attempt {attempt} failed; retrying"));
         sleep2();
     }
+}
+
+/// Helios control-plane image: install pinned deps, unpack the control-plane
+/// zone artifacts, bake what launch needs. Topology configuration (config-rss,
+/// sprockets keys, SMBIOS identity, RSS) is applied at launch, not here.
+///
+/// Per-launch, never baked: the emulated U.2/M.2 disks (xtask
+/// virtual-hardware), the sidecar P4 program (scadm propolis load-program),
+/// the rpool/dump zvol, and the emulated SP/RoT fleet, which `voxel launch
+/// --emu` stages on the host from the image's firmware or `--sp-firmware`.
+pub fn build_control_plane_image() -> Result<()> {
+    let version =
+        std::env::var("VOXEL_CP_VERSION").unwrap_or_else(|_| "unknown".into());
+
+    bring_up_network()?;
+    pkg_install(&["tofino", "looker", "htop", "jq"])?;
 
     // TUF images stage prebuilt zones + GZ software; source builds stage the
     // whole omicron dir and unpack through omicron-package.
@@ -448,6 +428,16 @@ pub fn build_control_plane_image() -> Result<()> {
         );
     }
 
+    note("baking voxel-boot SMF service");
+    let manifest = "/lib/svc/manifest/site/voxel-boot.xml";
+    fs::write(manifest, BOOT_MANIFEST)
+        .map_err(|e| anyhow::anyhow!("write {manifest}: {e}"))?;
+    if !run("svccfg", &["import", manifest]) {
+        warn(
+            "svccfg import voxel-boot failed (manifest staged for boot-time import)",
+        );
+    }
+
     let artifacts = capture("find", &["/opt/oxide", "-name", "*.tar.gz"])
         .map(|o| o.lines().filter(|l| !l.trim().is_empty()).count())
         .unwrap_or(0);
@@ -455,6 +445,118 @@ pub fn build_control_plane_image() -> Result<()> {
     // doing it here doesn't stick (later steps regenerate it for this VM).
     mark_ready(&format!(
         "voxel-cp version={version} unpacked_artifacts={artifacts}"
+    ))
+}
+
+/// Omicron checkout, cargo home and rustup home, one tree on the instance's
+/// own disk.
+const WORK: &str = "/work";
+const OMICRON_REPO: &str = "https://github.com/oxidecomputer/omicron";
+
+/// Helios builder image: git, rustup, omicron's builder prerequisites and the
+/// staged omicron rev checked out under /work. No compile: the target dir
+/// belongs to the builder instance. No baked agent: voxel-init is staged per
+/// run to match the driving voxel binary.
+pub fn build_builder_image() -> Result<()> {
+    let version = std::env::var("VOXEL_BUILDER_VERSION")
+        .unwrap_or_else(|_| "unknown".into());
+    let rev_file = format!("{CARGO_BAY}/omicron-rev");
+    let rev = fs::read_to_string(&rev_file)
+        .map_err(|e| anyhow::anyhow!("read {rev_file}: {e}"))?
+        .trim()
+        .to_string();
+    if rev.is_empty() {
+        bail!("{rev_file} is empty");
+    }
+
+    bring_up_network()?;
+    pkg_install(&["git", "rsync"])?;
+
+    fs::create_dir_all(WORK)
+        .map_err(|e| anyhow::anyhow!("mkdir {WORK}: {e}"))?;
+    // Toolchains and the cargo registry live under /work. PATH carries the
+    // out/ dirs the prerequisites script fills and then checks.
+    let omicron = format!("{WORK}/omicron");
+    let path = format!(
+        "{omicron}/out/cockroachdb/bin:{omicron}/out/clickhouse:\
+         {omicron}/out/dendrite-stub/bin:/work/cargo/bin:/opt/ooce/bin:{}",
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let envs = [
+        ("RUSTUP_HOME", "/work/rustup"),
+        ("CARGO_HOME", "/work/cargo"),
+        ("PATH", path.as_str()),
+    ];
+    fs::write(
+        format!("{WORK}/env.sh"),
+        "export RUSTUP_HOME=/work/rustup CARGO_HOME=/work/cargo\n\
+         export PATH=/work/omicron/out/cockroachdb/bin:/work/omicron/out/clickhouse:\
+         /work/omicron/out/dendrite-stub/bin:/work/cargo/bin:/opt/ooce/bin:$PATH\n",
+    )
+    .map_err(|e| anyhow::anyhow!("write {WORK}/env.sh: {e}"))?;
+    let profile = "/root/.profile";
+    let mut text = fs::read_to_string(profile).unwrap_or_default();
+    if !text.contains("/work/env.sh") {
+        text.push_str(". /work/env.sh\n");
+        fs::write(profile, text)
+            .map_err(|e| anyhow::anyhow!("write {profile}: {e}"))?;
+    }
+
+    note("installing rustup");
+    if !run(
+        "curl",
+        &[
+            "--proto",
+            "=https",
+            "--tlsv1.2",
+            "-sSfL",
+            "https://sh.rustup.rs",
+            "-o",
+            "/tmp/rustup-init.sh",
+        ],
+    ) {
+        bail!("download the rustup installer");
+    }
+    if !crate::sys::run_env(
+        "sh",
+        &[
+            "/tmp/rustup-init.sh",
+            "-y",
+            "--profile",
+            "minimal",
+            "--no-modify-path",
+        ],
+        &envs,
+    ) {
+        bail!("install rustup");
+    }
+
+    note(format!("cloning omicron {rev} -> {omicron}"));
+    if !run("git", &["clone", OMICRON_REPO, &omicron]) {
+        bail!("clone omicron");
+    }
+    if !run("git", &["-C", &omicron, "checkout", "--quiet", &rev]) {
+        bail!("checkout omicron {rev}");
+    }
+    std::env::set_current_dir(&omicron)
+        .map_err(|e| anyhow::anyhow!("cd {omicron}: {e}"))?;
+
+    run_retrying(
+        "./tools/install_builder_prerequisites.sh",
+        &["-y"],
+        &envs,
+        8,
+        15,
+    )?;
+
+    // The bake's cargo-bay copy stays on the disk. The rev request is
+    // removed from it.
+    let _ = fs::remove_file(&rev_file);
+    let rustc = capture("sh", &["-c", ". /work/env.sh && rustc --version"])
+        .unwrap_or_else(|| "?".into());
+    mark_ready(&format!(
+        "voxel-builder version={version} omicron={rev} rustc={}",
+        rustc.trim()
     ))
 }
 
@@ -495,13 +597,7 @@ pub fn build_frr_image() -> Result<()> {
     fs::remove_file("/etc/resolv.conf").ok();
     fs::write("/etc/resolv.conf", "nameserver 1.1.1.1\n")
         .map_err(|e| anyhow::anyhow!("write /etc/resolv.conf: {e}"))?;
-    note("waiting for DNS...");
-    for _ in 0..15 {
-        if run_quiet("getent", &["hosts", "deb.debian.org"]) {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_secs(2));
-    }
+    wait_for_dns("deb.debian.org");
 
     // apt-daily timers race the apt lock and can wipe FRR state.
     run_quiet(
