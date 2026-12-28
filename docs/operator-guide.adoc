@@ -177,7 +177,7 @@ fetch them, go to the
 https://github.com/oxidecomputer/voxel[voxel repository], click the green
 CI checkmark next to the last commit on `main`, find the buildomat job
 named `build`, and click **Details**. The build artifacts include `voxel`,
-`voxel-init`, and `sp-emu`.
+`voxel-init`, `voxel-init-linux` (the router image's agent), and `sp-emu`.
 
 === Configuration
 
@@ -326,8 +326,19 @@ as-is, which is useful for testing control-plane changes on a running rack.
 
 === Router Image
 
-The FRR router image only needs to be built once. The argument is an image
-label, it can be any name you choose:
+The FRR router image only needs to be built once. It stages a static Linux
+build of `voxel-init`, found next to the `voxel` binary as `voxel-init-linux`
+(what CI publishes) or in cargo's target directory. From a source checkout,
+cross-compile it first:
+
+[source,sh]
+----
+rustup target add x86_64-unknown-linux-musl
+RUSTFLAGS='-C linker=rust-lld -C link-self-contained=yes' \
+    cargo build --release -p voxel-init --target x86_64-unknown-linux-musl
+----
+
+The argument is an image label, it can be any name you choose:
 
 [source,sh]
 ----
@@ -337,6 +348,58 @@ pfexec voxel image create-frr proto
 This produces `voxel-frr-proto`. The FRR configuration (BGP peers, route
 announcements) is generated at launch, so the image itself contains no
 topology-specific settings.
+
+=== Builder Image
+
+The builder image is a Helios guest with git, rustup and Omicron's builder
+prerequisites installed, and a checkout of the Omicron commit Voxel is pinned
+to under `/work`. It is the build host for the in-guest build flow, which
+needs no Rust toolchain or git on the Helios host. The argument is an image
+label; `--omicron` checks out a different Omicron rev:
+
+[source,sh]
+----
+pfexec voxel image create-builder proto
+----
+
+This produces `voxel-builder-proto`, about 9 GB, in roughly ten minutes. A
+builder instance boots from it and keeps its own Omicron build cache on its
+own disk, so you rebuild the image only to pick up newer prerequisites or a
+different Omicron checkout, not for every build.
+
+=== Building in the Builder
+
+A builder is a persistent guest for one Omicron commit, named by the
+commit's first 7 hex digits. Its disk keeps the checkout, the cargo caches
+and the target directory between sessions. A commit's first `up` copies the
+disk of the most recently used builder, so even a new commit builds
+incrementally; only the very first builder (or `up --fresh`) clones the
+builder image and does a full build. Several builders can be up at once,
+memory permitting (in isolated mode only one, as they share an address). The
+Helios host needs no Rust toolchain or git for any of this.
+
+Commands other than `up` take the commit optionally: without it they act on
+the only builder that is up.
+
+[source,sh]
+----
+pfexec voxel builder up <sha>                  # boot <sha>'s builder, checked out at <sha>
+pfexec voxel builder up <sha> --force          # discard uncommitted changes in its checkout
+pfexec voxel builder login [<sha>]             # root shell in the builder
+pfexec voxel builder sync /path/to/omicron     # push a local tree into /work/omicron
+pfexec voxel builder build [<sha>]             # build, package, bake voxel-cp-<sha>
+pfexec voxel builder build --label my-change   # ... or bake voxel-cp-my-change
+pfexec voxel builder snap before-refactor      # checkpoint the disk: checkout, edits, caches
+pfexec voxel builder restore before-refactor   # roll back to it; later snapshots are discarded
+pfexec voxel builder status                    # list the builders
+pfexec voxel builder status <sha>              # one builder's checkout and snapshots
+pfexec voxel builder down [<sha>]              # halt, keep the disk
+pfexec voxel builder down <sha> --destroy      # halt and discard the disk (asks first)
+----
+
+Images from `builder build` are stamped with the Omicron commit they were
+built from and whether the tree had uncommitted changes; `voxel image ls`
+shows both. Sizing comes from the `[builder]` section of `voxel.toml`.
 
 === Configuring Images
 
@@ -455,6 +518,13 @@ To log into a sled's global zone directly:
 pfexec voxel host login g0
 ----
 
+`ssh root@<address>` works here too (from any tool, e.g., TRAMP, scp, rsync).
+At launch, voxel stages your SSH public key (the first of
+`~/.ssh/id_ed25519.pub`, `id_ecdsa.pub`, or `id_rsa.pub`) into every sled and
+router, and `voxel host ls` prints their set of external addresses. Set
+`falcon.ssh_pubkey` explicitly to use a different key/path, or to `""` to stage
+none at all; see `docs/parameters.md`.
+
 To connect to a specific control-plane zone (e.g., a switch zone), use the
 technician port command:
 
@@ -519,8 +589,9 @@ configuration.
 
 With the route in place, the rack's external services are reachable by IP.
 The rack runs its own external DNS servers (at the `external_dns_ips`
-addresses in the service pool), which are authoritative for the configured
-DNS zone (`oxide.test` is the default). To resolve rack hostnames from your
+addresses in the service pool), which are authoritative for the rack's zone:
+`rack<N>.` prefixed to `network.dns_zone`, so `rack1.oxide.test` by default.
+A query for the bare `oxide.test` gets SERVFAIL. To resolve rack hostnames from your
 workstation, either forward that zone to the rack's DNS servers in your
 resolver configuration, or add entries to `/etc/hosts`. For example, if the
 DNS query above returned `198.51.100.23`:
@@ -531,21 +602,37 @@ DNS query above returned `198.51.100.23`:
 ----
 
 Use the address returned by the DNS query, which may differ from this example.
-`voxel status` reattaches to RSS progress; it does not report the Nexus
-address. Without DNS or `/etc/hosts` configuration, you can navigate directly
-to the discovered IP.
+`voxel launch` and `voxel status` finish by printing the rack's endpoints:
+the DNS zone, the external DNS servers, the console URL, the Nexus addresses
+the silo name resolves to, and the recovery login. Use one of those Nexus
+addresses for the `/etc/hosts` entry. Browsing to the address itself does not
+work on a default (TLS) rack; see below.
 
 At default settings, the web console is at:
 
 ----
-http://recovery.sys.rack1.oxide.test
+https://recovery.sys.rack1.oxide.test
 ----
 
-Voxel does not provide TLS certificates by default, so Nexus serves the API and
-console over HTTP on port 80. To use HTTPS, provide a certificate during rack
-setup as described in Omicron's
-https://github.com/oxidecomputer/omicron/blob/main/docs/how-to-run.adoc[how-to-run
-guide].
+A default launch sets the rack up through wicketd's commission API, which
+requires a TLS certificate, so Nexus serves the API and console over HTTPS on
+port 443 only. Voxel issues that certificate from a per-rack CA it generates at
+launch and keeps at `.falcon/rack<N>-ca.pem` in the workdir (removed with the
+rack).
+
+Nexus is reachable over TLS by name only. It picks its certificate from the
+TLS SNI name and refuses a handshake without one, and clients send no SNI to
+a bare IP (`curl https://198.51.100.23` fails with `tlsv1 alert access
+denied`). So the silo name must resolve, through `/etc/hosts` or the rack's
+DNS as above:
+
+[source,sh]
+----
+curl --cacert .falcon/rack1-ca.pem https://recovery.sys.rack1.oxide.test/v1/ping
+----
+
+`voxel commtest` passes the CA to commtest itself. A rack launched with
+`--init-rss` has no certificate and serves plain HTTP on port 80.
 
 The default recovery silo credentials are:
 
@@ -570,12 +657,14 @@ host, or both), then authenticate it against your Voxel rack:
 
 [source,sh]
 ----
-oxide auth login --host http://recovery.sys.rack1.oxide.test
+oxide auth login --host https://recovery.sys.rack1.oxide.test
 ----
 
-This stores a session token for subsequent commands. If you are accessing Nexus
-by IP rather than hostname, substitute the address returned by the DNS query
-above (for example, `http://198.51.100.23`).
+This stores a session token for subsequent commands. Use the hostname, not an
+IP (see above); the name must resolve on the machine you run it on. The CLI
+must trust the rack's CA
+(`.falcon/rack1-ca.pem`); add it to the trust store of the machine you run it
+on. On an `--init-rss` rack, use `http://` instead.
 
 NOTE: If you are running the Oxide CLI from a workstation rather than the
 Helios host, the rack's service addresses are not directly reachable until you
@@ -647,20 +736,26 @@ Start a new login session afterward, then run the test:
 voxel commtest
 ----
 
-This builds and runs the test matched to the control-plane image's Omicron
-version. You can also specify the traffic type:
+This runs Omicron's unicast `commtest`, linked into voxel as a library. It needs no
+toolchain on the host, and it reaches the rack's API by name through the rack's
+own DNS and CA, so it needs no `/etc/hosts` entry.
+
+The multicast phases are not in the built-in test yet. Run them from an Omicron
+checkout that has them; voxel builds that checkout's `commtest` (so the host
+needs `cargo`) and runs it:
 
 [source,sh]
 ----
-# Unicast only (the default).
-voxel commtest --traffic unicast
-
 # Multicast only.
-voxel commtest --traffic multicast
+voxel commtest --source /path/to/omicron --traffic multicast
 
 # Both phases.
-voxel commtest --traffic both
+voxel commtest --source /path/to/omicron --traffic both
 ----
+
+An Omicron-built `commtest` uses the system resolver, so with `--source` the
+silo name must resolve on the host; voxel prints the `/etc/hosts` line to add
+when it does not.
 
 === The Web Console
 
@@ -668,10 +763,11 @@ The Oxide web console is served by Nexus at the rack's external address. Once
 you have DNS configured (see <<Reaching the Rack from Another Device>>), open:
 
 ----
-http://recovery.sys.rack1.oxide.test
+https://recovery.sys.rack1.oxide.test
 ----
 
-Log in with the default recovery silo credentials (`recovery` / `oxide`).
+Your browser will warn about the certificate unless it trusts the rack's CA
+(`.falcon/rack1-ca.pem`). Log in with the default recovery silo credentials (`recovery` / `oxide`).
 
 The console provides a graphical interface for the same operations available
 through the API: creating projects, managing networking, viewing sled
@@ -751,8 +847,11 @@ increasing the rack count.
 - **Emulated SPs and RoTs**: `voxel launch --emu` runs real Hubris firmware
   on emulated SP and RoT cores via
   https://github.com/oxidecomputer/sp-emu[sp-emu], with rack setup driven
-  through wicketd. See the "Emulated SPs and RoTs" section of the README and
-  the `voxel sp` command family.
+  through wicketd. Every image carries the firmware its Omicron commit pins:
+  a `--from-tuf` image takes it from the repo, a source-built image fetches
+  it from permslip during the build. `--sp-firmware` overrides either. See
+  the "Emulated SPs and RoTs" section of the README and the `voxel sp`
+  command family.
 - **Network validation**: `voxel network validate` checks link states, BGP
   sessions, and routes on a running rack.
 - **TUF repository seeding**: `voxel repo seed` populates sled artifact

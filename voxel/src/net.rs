@@ -12,6 +12,7 @@ use std::future::Future;
 use std::time::{Duration, Instant};
 
 use crate::rss::strip_ansi;
+use crate::util::shell_quote;
 
 /// Absolute path to `route`. Not all invoking shells carry /usr/sbin on PATH
 /// (commtest re-executes voxel under a fresh login), so spawn it absolutely.
@@ -26,6 +27,12 @@ pub(crate) const ZLOGIN: &str = "zlogin oxz_switch";
 /// redirections / quoting around the result).
 pub(crate) fn zlogin(cmd: &str) -> String {
     format!("{ZLOGIN} {cmd}")
+}
+
+/// Like [`zlogin`], but quoted so that the command is entirely interpreted in
+/// the switch zone, including `|`, `;`, `&&`, `*` and `>`.
+pub(crate) fn quoted_zlogin(cmd: &str) -> String {
+    zlogin(&shell_quote(cmd))
 }
 
 /// Soft bound on a serial-console resolution. The exec itself completes in a
@@ -250,6 +257,46 @@ pub(crate) fn ensure_askpass() -> Option<camino::Utf8PathBuf> {
     Some(askpass)
 }
 
+/// Run `ssh root@<ip> <remote>` with inherited stdio, for long commands the
+/// operator should watch. Fails on a nonzero remote exit.
+pub(crate) fn ssh_run(ip: &str, remote: &str) -> anyhow::Result<()> {
+    let askpass =
+        ensure_askpass().context("write the empty-password askpass helper")?;
+    let status = std::process::Command::new("ssh")
+        .env("SSH_ASKPASS", &askpass)
+        .env("SSH_ASKPASS_REQUIRE", "force")
+        .stdin(std::process::Stdio::null())
+        .args(EPHEMERAL_HOST_OPTS)
+        .args(PASSWORD_AUTH_OPTS)
+        .args(["-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=4"])
+        .arg(format!("root@{ip}"))
+        .arg(remote)
+        .status()
+        .context("run ssh")?;
+    if !status.success() {
+        anyhow::bail!("remote command on {ip} failed ({status})");
+    }
+    Ok(())
+}
+
+/// An `rsync` reaching root@<ip> over the same ssh options as [`ssh_run`].
+/// The caller adds the flags, sources and destination.
+pub(crate) fn rsync_over_ssh() -> anyhow::Result<std::process::Command> {
+    let askpass =
+        ensure_askpass().context("write the empty-password askpass helper")?;
+    let ssh = format!(
+        "ssh {} {}",
+        EPHEMERAL_HOST_OPTS.join(" "),
+        PASSWORD_AUTH_OPTS.join(" ")
+    );
+    let mut c = std::process::Command::new("rsync");
+    c.env("SSH_ASKPASS", &askpass)
+        .env("SSH_ASKPASS_REQUIRE", "force")
+        .arg("-e")
+        .arg(ssh);
+    Ok(c)
+}
+
 pub(crate) fn ssh_capture(ip: &str, remote: &str) -> Option<String> {
     let out = ssh_exec(ip, remote)?;
     out.status
@@ -368,6 +415,110 @@ fn dig_soa(dns_ip: &str, zone: &str) -> Option<bool> {
     }
 }
 
+/// Print where a rack's external services are. Each rack's DNS zone is
+/// `rack<N>.<network.dns_zone>`, not the bare configured zone, and nothing
+/// else says so. The recovery silo's Nexus addresses are looked up through
+/// the rack's own DNS. A failed lookup is reported, not treated as an error.
+pub(crate) fn print_endpoints(cfg: &voxel_config::VoxelConfig) {
+    let racks = cfg.topology.racks();
+    let silo = &cfg.recovery_silo;
+    let default_login = voxel_config::RecoverySiloCfg::default();
+    // Built whole and written once: line by line, it interleaves with the
+    // logger's own (asynchronous) output.
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    let _ = writeln!(out);
+    for rack in 0..racks {
+        let net = cfg.network.for_rack(rack);
+        let dns: Vec<&str> =
+            net.external_dns_ips.iter().map(String::as_str).collect();
+        let _ = writeln!(out, "rack{} endpoints", rack + 1);
+        let _ = writeln!(
+            out,
+            "  DNS zone     : {}  (network.dns_zone {:?} with the rack{} prefix)",
+            net.dns_zone,
+            cfg.network.dns_zone,
+            rack + 1
+        );
+        let _ = writeln!(out, "  external DNS : {}", dns.join(", "));
+        // Silos are cluster-wide: the recovery silo lives in rack 0's zone.
+        if rack > 0 {
+            continue;
+        }
+        let host = format!("{}.sys.{}", silo.silo_name, net.dns_zone);
+        // A commission-driven launch serves TLS only, from the rack's CA.
+        let ca = crate::commission::rack_ca_path(rack);
+        if ca.is_file() {
+            let abs = std::env::current_dir()
+                .ok()
+                .and_then(|d| camino::Utf8PathBuf::try_from(d).ok())
+                .map(|d| d.join(&ca))
+                .unwrap_or(ca);
+            let _ = writeln!(out, "  console/API  : https://{host}");
+            let _ = writeln!(out, "  CA           : {abs}");
+            let _ = writeln!(
+                out,
+                "  note         : TLS by name only (Nexus requires SNI); \
+                 /etc/hosts or the rack DNS must resolve {host}"
+            );
+        } else {
+            let _ = writeln!(out, "  console/API  : http://{host}");
+        }
+        if let Some(dns_ip) = dns.first() {
+            match dig_a(dns_ip, &host) {
+                Some(ips) if !ips.is_empty() => {
+                    let _ =
+                        writeln!(out, "  Nexus        : {}", ips.join(", "));
+                }
+                Some(_) => {
+                    let _ = writeln!(
+                        out,
+                        "  Nexus        : {host} does not resolve yet \
+                         (dig {host} @{dns_ip})"
+                    );
+                }
+                None => {}
+            }
+        }
+        if silo.user_password_hash == default_login.user_password_hash {
+            let _ =
+                writeln!(out, "  login        : {} / oxide", silo.user_name);
+        } else {
+            let _ = writeln!(
+                out,
+                "  login        : {} (password set by recovery_silo.user_password_hash)",
+                silo.user_name
+            );
+        }
+    }
+    use std::io::Write as _;
+    let mut stdout = std::io::stdout().lock();
+    let _ = stdout.write_all(out.as_bytes());
+    let _ = stdout.flush();
+}
+
+/// `dig +short <name> A @<dns_ip>`: the addresses, `Some(vec![])` if the server
+/// gave none, `None` if `dig` isn't installed.
+pub(crate) fn dig_a(dns_ip: &str, name: &str) -> Option<Vec<String>> {
+    let o = std::process::Command::new("dig")
+        .args(["+short", "+timeout=3", "+tries=1"])
+        .arg(format!("@{dns_ip}"))
+        .args([name, "A"])
+        .output()
+        .ok()?;
+    if !o.status.success() {
+        return Some(Vec::new());
+    }
+    let mut ips: Vec<String> = String::from_utf8_lossy(&o.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|l| l.parse::<std::net::Ipv4Addr>().is_ok())
+        .map(str::to_string)
+        .collect();
+    ips.sort_by_key(|ip| ip.parse::<std::net::Ipv4Addr>().ok());
+    Some(ips)
+}
+
 /// (Re)point the host route for the rack's external network (`prefix`) at ce's
 /// current external IP. ce's host-facing NIC gets a fresh random MAC - and thus
 /// a fresh DHCP IP - every launch, so any static route goes stale; discovering
@@ -470,4 +621,58 @@ pub(crate) async fn set_external_route(
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use camino::Utf8Path;
+    use std::fs;
+
+    #[test]
+    fn quoted_zlogin_quotes_the_command() {
+        assert_eq!(quoted_zlogin("a | b"), zlogin("'a | b'"));
+        assert_eq!(quoted_zlogin("echo 'x'"), zlogin(r"'echo '\''x'\'''"));
+    }
+
+    /// Runs `quoted_zlogin(command)` in a shell in `sled`, with a `zlogin`
+    /// that moves to `zone`. The folders stand in for different zones in this
+    /// case.
+    fn run_quoted_zlogin(dir: &Utf8Path, command: &str) -> String {
+        let script = format!(
+            r#"zlogin() {{ shift; (cd ../zone && sh -c "$*"); }}; {}"#,
+            quoted_zlogin(command)
+        );
+        let out = std::process::Command::new("sh")
+            .args(["-c", &script])
+            .current_dir(dir.join("sled"))
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    #[test]
+    fn quoted_zlogin_runs_the_whole_command_in_the_zone() {
+        let dir = crate::util::temp_dir().join("voxel-quoted-zlogin");
+        let _ = fs::remove_dir_all(&dir);
+        for d in ["sled", "zone"] {
+            fs::create_dir_all(dir.join(d)).unwrap();
+            fs::write(dir.join(d).join(format!("in-{d}")), "").unwrap();
+        }
+
+        // What follows a `|`, `;` or `&&` runs in the zone.
+        for command in ["true | ls", "true; ls", "true && ls"] {
+            assert_eq!(
+                run_quoted_zlogin(&dir, command),
+                "in-zone",
+                "{command}"
+            );
+        }
+        // `*` matches the zone's files.
+        assert_eq!(run_quoted_zlogin(&dir, "echo *"), "in-zone");
+        // `>` writes in the zone.
+        run_quoted_zlogin(&dir, "true > out");
+        assert!(dir.join("zone/out").exists());
+        assert!(!dir.join("sled/out").exists());
+    }
 }

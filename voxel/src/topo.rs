@@ -39,6 +39,10 @@ impl Topo {
             })
     }
 
+    pub(crate) fn is_router(&self, name: &str) -> bool {
+        self.routers.iter().any(|(r, _)| r == name)
+    }
+
     /// Each rack's RSS node (its first bootstrap sled), in rack order.
     pub(crate) fn rss_sleds(&self) -> Vec<&(SledDesc, NodeRef)> {
         let mut seen = BTreeSet::new();
@@ -182,12 +186,12 @@ pub(crate) fn build_topo(
 }
 
 /// Host-side staging root, one directory per node, mounted at /opt/cargo-bay.
-const CARGO_BAY: &str = "./cargo-bay";
+pub(crate) const CARGO_BAY: &str = "./cargo-bay";
 
 /// Host-side staging root for the emulated SP fleet, one directory per rack.
 const SP_FLEET_DIR: &str = "./sp-fleet";
 
-fn cargo_bay(node: &str) -> Utf8PathBuf {
+pub(crate) fn cargo_bay(node: &str) -> Utf8PathBuf {
     Utf8Path::new(CARGO_BAY).join(node)
 }
 
@@ -226,6 +230,10 @@ pub(crate) fn reset_node_cargo_bay(cfg: &VoxelConfig) -> anyhow::Result<()> {
 /// Sled-agent config schema stamps on an image dataset.
 pub(crate) const PROP_DATA_LINKS: &str = "voxel:data-links-schema";
 pub(crate) const PROP_DISKS: &str = "voxel:disks-schema";
+/// The omicron commit a source-built image was built from.
+pub(crate) const PROP_OMICRON_COMMIT: &str = "voxel:omicron-commit";
+/// Whether that checkout carried uncommitted changes.
+pub(crate) const PROP_OMICRON_DIRTY: &str = "voxel:omicron-dirty";
 /// TUF system version stamped on a --from-tuf image.
 pub(crate) const PROP_TUF_VERSION: &str = "voxel:tuf-version";
 /// Firmware directory image create --from-tuf extracted from the same repo.
@@ -616,15 +624,11 @@ fn stage_sp_emu(
         .parent()
         .and_then(|p| p.parent())
         .map(|p| p.join(".tuf-host").join(format!("phase1-{key}.rom")));
-    match rom {
-        Some(rom) if rom.exists() => {
-            fs::copy(&rom, out.join("host-phase1.rom"))
-                .with_context(|| format!("stage host phase 1 from {rom}"))?;
-        }
-        _ => eprintln!(
-            "[voxel] no cached host phase 1 rom for {key}; \
-             gimlet host flash stays blank"
-        ),
+    // Only `--from-tuf` images cache one. Without it the host flash stays
+    // blank, which is normal: the sleds boot from their disks either way.
+    if let Some(rom) = rom.filter(|r| r.exists()) {
+        fs::copy(&rom, out.join("host-phase1.rom"))
+            .with_context(|| format!("stage host phase 1 from {rom}"))?;
     }
     Ok(())
 }
