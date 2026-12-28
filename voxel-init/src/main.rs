@@ -11,6 +11,7 @@
 //! orchestration of OS commands, so the same source builds for both targets;
 //! only the role selected at runtime differs.
 
+mod builder;
 mod gimlet;
 mod install;
 mod router;
@@ -34,6 +35,8 @@ enum Cmd {
     Gimlet,
     /// Bring up a customer router/edge from a voxel-frr image (linux / debian).
     Router,
+    /// Bring up the omicron build host from a voxel-builder image (helios).
+    Builder,
     /// Image-BUILD-time install, run inside the builder guest by `image bake`.
     /// Installs baked software only; applies no topology configuration.
     Install {
@@ -41,6 +44,9 @@ enum Cmd {
         #[arg(long, value_enum)]
         role: InstallRole,
     },
+    /// Internal: the `svc:/oxide/voxel-boot` SMF method.
+    #[command(hide = true)]
+    GimletBoot,
     /// Internal: the detached switch-config enforcer for a scrimlet's slot
     /// (spawned by `gimlet`)—swaps the launch-count MGS + sp-sim configs in.
     #[command(hide = true)]
@@ -60,15 +66,26 @@ enum InstallRole {
     Cp,
     /// voxel-frr router image (linux / debian).
     Frr,
+    /// voxel-builder omicron build host (illumos / helios).
+    Builder,
 }
 
 fn main() {
     let result = match Cli::parse().cmd {
         Cmd::Gimlet => gimlet::bring_up(),
+        Cmd::GimletBoot => {
+            // Always exit 0: sled-agent depends on this service.
+            if let Err(e) = gimlet::boot() {
+                eprintln!("[voxel-init] boot bring-up failed: {e:#}");
+            }
+            Ok(())
+        }
         Cmd::Router => router::bring_up(),
+        Cmd::Builder => builder::bring_up(),
         Cmd::Install { role } => match role {
             InstallRole::Cp => install::build_control_plane_image(),
             InstallRole::Frr => install::build_frr_image(),
+            InstallRole::Builder => install::build_builder_image(),
         },
         Cmd::SwitchEnforcer { slot } => {
             gimlet::switch_enforcer(slot);

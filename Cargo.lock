@@ -161,6 +161,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "arrayvec"
+version = "0.7.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d3fb67a6e08acf24fdeccbac2cb6ac4305825bd1f117462e0e6f2f193345ad56"
+
+[[package]]
 name = "async-compression"
 version = "0.4.43"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -404,6 +410,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "blake3"
+version = "1.8.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6d9e454fc11f76977dc803893aff6304ed33d6a26efae8696573bea74baa27ae"
+dependencies = [
+ "arrayvec",
+ "cc",
+ "cfg-if",
+ "constant_time_eq",
+ "cpufeatures 0.3.0",
+]
+
+[[package]]
 name = "block-buffer"
 version = "0.10.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -460,7 +479,7 @@ dependencies = [
  "iddqd",
  "omicron-common",
  "omicron-passwords",
- "omicron-uuid-kinds",
+ "omicron-uuid-kinds 0.1.0 (git+https://github.com/oxidecomputer/omicron?rev=77901ac4bb2d6e1ac6dd7380b3758129b73f69cd)",
  "omicron-workspace-hack",
  "schemars 0.8.22",
  "serde",
@@ -531,6 +550,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "bbbad30e4b4c14a39e3cc8aed085a12a327257c316619c93581e017bc52be591"
 dependencies = [
  "serde_core",
+]
+
+[[package]]
+name = "camino-tempfile"
+version = "1.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "64308c4c82a5c38679945ddf88738dc1483dcc563bbb5780755ae9f8497d2b20"
+dependencies = [
+ "camino",
+ "tempfile",
 ]
 
 [[package]]
@@ -736,6 +765,16 @@ checksum = "1d07550c9036bf2ae0c684c4297d503f838287c83c53686d05370d0e139ae570"
 
 [[package]]
 name = "colored"
+version = "2.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "117725a109d387c937a1533ce01b450cbde6b88abceea8473c4d7a85853cda3c"
+dependencies = [
+ "lazy_static",
+ "windows-sys 0.59.0",
+]
+
+[[package]]
+name = "colored"
 version = "3.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "faf9468729b8cbcea668e36183cb69d317348c2e08e994829fb56ebfdfbaac34"
@@ -751,6 +790,28 @@ checksum = "ba5a308b75df32fe02788e748662718f03fde005016435c444eea572398219fd"
 dependencies = [
  "bytes",
  "memchr",
+]
+
+[[package]]
+name = "commtest"
+version = "0.1.0"
+source = "git+https://github.com/oxidecomputer/omicron?rev=a4b60a0bb04292981492339ab2d2e2f618759cbc#a4b60a0bb04292981492339ab2d2e2f618759cbc"
+dependencies = [
+ "anyhow",
+ "clap",
+ "colored 2.2.0",
+ "humantime",
+ "internet-checksum",
+ "ispf",
+ "omicron-workspace-hack",
+ "oxide-client 0.1.0 (git+https://github.com/oxidecomputer/omicron?rev=a4b60a0bb04292981492339ab2d2e2f618759cbc)",
+ "rand 0.9.4",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "socket2 0.5.10",
+ "tokio",
+ "uuid",
 ]
 
 [[package]]
@@ -820,6 +881,12 @@ name = "const-oid"
 version = "0.10.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a6ef517f0926dd24a1582492c791b6a4818a4d94e789a334894aa15b0d12f55c"
+
+[[package]]
+name = "constant_time_eq"
+version = "0.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3d52eff69cd5e647efe296129160853a42795992097e8af39800e1060caeea9b"
 
 [[package]]
 name = "convert_case"
@@ -962,19 +1029,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "acdd7c62a3665c7f6830a51635d9ac9b23ed385797f70a83bb8bafe9c572ab2b"
 dependencies = [
  "winapi",
-]
-
-[[package]]
-name = "crucible-client-types"
-version = "0.1.0"
-source = "git+https://github.com/oxidecomputer/crucible?rev=ad8a31742adc45e925e63443a5b43c8e30604022#ad8a31742adc45e925e63443a5b43c8e30604022"
-dependencies = [
- "base64 0.22.1",
- "crucible-workspace-hack",
- "schemars 0.8.22",
- "serde",
- "serde_json",
- "uuid",
 ]
 
 [[package]]
@@ -1774,7 +1828,7 @@ dependencies = [
  "dropshot",
  "gateway-messages",
  "hex",
- "omicron-uuid-kinds",
+ "omicron-uuid-kinds 0.1.0 (git+https://github.com/oxidecomputer/omicron?rev=77901ac4bb2d6e1ac6dd7380b3758129b73f69cd)",
  "omicron-workspace-hack",
  "schemars 0.8.22",
  "serde",
@@ -2226,7 +2280,7 @@ dependencies = [
  "libc",
  "percent-encoding",
  "pin-project-lite",
- "socket2",
+ "socket2 0.6.4",
  "system-configuration",
  "tokio",
  "tower-layer",
@@ -2468,12 +2522,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "internet-checksum"
+version = "0.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fc6d6206008e25125b1f97fbe5d309eb7b85141cf9199d52dbd3729a1584dd16"
+
+[[package]]
 name = "ipconfig"
 version = "0.3.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4d40460c0ce33d6ce4b0630ad68ff63d6661961c48b6dba35e5a4d81cfb48222"
 dependencies = [
- "socket2",
+ "socket2 0.6.4",
  "widestring",
  "windows-registry",
  "windows-result",
@@ -2518,6 +2578,14 @@ name = "is_terminal_polyfill"
 version = "1.70.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a6cb138bb79a146c1bd460005623e142ef0181e3d0219cb493e02f7d08a35695"
+
+[[package]]
+name = "ispf"
+version = "0.1.0"
+source = "git+https://github.com/oxidecomputer/ispf#2e04bbfe8547b95e92f0dcdd85e08efb974eda0a"
+dependencies = [
+ "serde",
+]
 
 [[package]]
 name = "itertools"
@@ -2708,7 +2776,7 @@ source = "git+https://github.com/oxidecomputer/dlpi-sys#7bd1bc8027d31a257da7a864
 [[package]]
 name = "libfalcon"
 version = "0.1.0"
-source = "git+https://github.com/oxidecomputer/falcon?rev=6b1494b831bc18b588b0b591341f099e8f299533#6b1494b831bc18b588b0b591341f099e8f299533"
+source = "git+https://github.com/oxidecomputer/falcon?rev=b696349855b9d8e9d9cfe7539b8b531eeeb44cf7#b696349855b9d8e9d9cfe7539b8b531eeeb44cf7"
 dependencies = [
  "anstyle",
  "anyhow",
@@ -2716,7 +2784,7 @@ dependencies = [
  "camino",
  "cargo_toml",
  "clap",
- "colored",
+ "colored 3.1.1",
  "futures",
  "indicatif",
  "libc",
@@ -2730,6 +2798,7 @@ dependencies = [
  "reqwest",
  "ron",
  "serde",
+ "serde_json",
  "sha2",
  "slog",
  "slog-async",
@@ -2760,7 +2829,7 @@ source = "git+https://github.com/oxidecomputer/netadm-sys?branch=main#33fd10c84c
 dependencies = [
  "anyhow",
  "cfg-if",
- "colored",
+ "colored 3.1.1",
  "dlpi",
  "libc",
  "num_enum",
@@ -2769,7 +2838,7 @@ dependencies = [
  "oxnet",
  "rand 0.10.1",
  "rusty-doors",
- "socket2",
+ "socket2 0.6.4",
  "thiserror 2.0.18",
  "tracing",
  "winnow 1.0.3",
@@ -3152,7 +3221,7 @@ dependencies = [
  "macaddr",
  "omicron-generation-kinds",
  "omicron-ledger",
- "omicron-uuid-kinds",
+ "omicron-uuid-kinds 0.1.0 (git+https://github.com/oxidecomputer/omicron?rev=77901ac4bb2d6e1ac6dd7380b3758129b73f69cd)",
  "omicron-workspace-hack",
  "oxnet",
  "parse-display",
@@ -3229,6 +3298,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "omicron-uuid-kinds"
+version = "0.1.0"
+source = "git+https://github.com/oxidecomputer/omicron?rev=a4b60a0bb04292981492339ab2d2e2f618759cbc#a4b60a0bb04292981492339ab2d2e2f618759cbc"
+dependencies = [
+ "daft",
+ "newtype-uuid",
+ "newtype-uuid-macros",
+ "paste",
+ "schemars 0.8.22",
+]
+
+[[package]]
 name = "omicron-workspace-hack"
 version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3291,10 +3372,36 @@ dependencies = [
  "hickory-resolver",
  "http",
  "hyper",
- "omicron-uuid-kinds",
+ "omicron-uuid-kinds 0.1.0 (git+https://github.com/oxidecomputer/omicron?rev=77901ac4bb2d6e1ac6dd7380b3758129b73f69cd)",
  "omicron-workspace-hack",
  "progenitor 0.15.1",
  "progenitor-client 0.15.1",
+ "rand 0.9.4",
+ "regress 0.10.5",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.18",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
+name = "oxide-client"
+version = "0.1.0"
+source = "git+https://github.com/oxidecomputer/omicron?rev=a4b60a0bb04292981492339ab2d2e2f618759cbc#a4b60a0bb04292981492339ab2d2e2f618759cbc"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "chrono",
+ "futures",
+ "hickory-resolver",
+ "http",
+ "hyper",
+ "omicron-uuid-kinds 0.1.0 (git+https://github.com/oxidecomputer/omicron?rev=a4b60a0bb04292981492339ab2d2e2f618759cbc)",
+ "omicron-workspace-hack",
+ "progenitor 0.16.1",
+ "progenitor-client 0.16.1",
  "rand 0.9.4",
  "regress 0.10.5",
  "reqwest",
@@ -3679,17 +3786,6 @@ dependencies = [
 
 [[package]]
 name = "progenitor"
-version = "0.14.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d8ba1d77160e6d5c95bdf0792527f76bf528791093fa83015bc2908a0ba9d076"
-dependencies = [
- "progenitor-client 0.14.0",
- "progenitor-impl 0.14.0",
- "progenitor-macro 0.14.0",
-]
-
-[[package]]
-name = "progenitor"
 version = "0.15.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "15bd395aa613c6491be9233fae4a870a35cd611655c0ef1cbaae7aa9e1c4c0e6"
@@ -3700,10 +3796,21 @@ dependencies = [
 ]
 
 [[package]]
-name = "progenitor-client"
-version = "0.14.0"
+name = "progenitor"
+version = "0.16.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4e8a874cf25a33cac7a01b9c1de87bcfbc8aea93f3156d09dcc3bee516a78926"
+checksum = "34c1ae9a579ea631276daef15ee3b5c872f90860a1b54d5b6df72aa189881fc7"
+dependencies = [
+ "progenitor-client 0.16.1",
+ "progenitor-impl 0.16.1",
+ "progenitor-macro 0.16.1",
+]
+
+[[package]]
+name = "progenitor-client"
+version = "0.15.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6aa13eb6d9499a851512ec8fa3280f586be059682da4f05d953924be45d736f0"
 dependencies = [
  "bytes",
  "futures-core",
@@ -3716,9 +3823,9 @@ dependencies = [
 
 [[package]]
 name = "progenitor-client"
-version = "0.15.1"
+version = "0.16.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6aa13eb6d9499a851512ec8fa3280f586be059682da4f05d953924be45d736f0"
+checksum = "77a5c9bb7a283a09f3ed5fab3a41fc1afb73782b7ca6f701ed26cb457b5fca3f"
 dependencies = [
  "bytes",
  "futures-core",
@@ -3745,28 +3852,6 @@ dependencies = [
 
 [[package]]
 name = "progenitor-impl"
-version = "0.14.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f6e349eed84b9a1a6a5dbe478d335e3df73d32a93c5eefe571c9b8cb298aab5d"
-dependencies = [
- "heck 0.5.0",
- "http",
- "indexmap 2.14.0",
- "openapiv3",
- "proc-macro2",
- "quote",
- "regex",
- "schemars 0.8.22",
- "serde",
- "serde_json",
- "syn 2.0.118",
- "thiserror 2.0.18",
- "typify 0.6.2",
- "unicode-ident",
-]
-
-[[package]]
-name = "progenitor-impl"
 version = "0.15.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3d9fbe5a1aa114c6c7c507a30ebeb0b12de383edab951ea27300210a3841917c"
@@ -3783,26 +3868,30 @@ dependencies = [
  "serde_json",
  "syn 3.0.3",
  "thiserror 2.0.18",
- "typify 0.8.0",
+ "typify",
  "unicode-ident",
 ]
 
 [[package]]
-name = "progenitor-macro"
-version = "0.14.0"
+name = "progenitor-impl"
+version = "0.16.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "efa969a1349979c5f64347f204e794781a86d738206d75672e6c9493f5910002"
+checksum = "0605947a436e83717c41205dc5c308e845890c424c48d851783ccf04f173bec8"
 dependencies = [
+ "heck 0.5.0",
+ "http",
+ "indexmap 2.14.0",
  "openapiv3",
  "proc-macro2",
- "progenitor-impl 0.14.0",
  "quote",
+ "regex",
  "schemars 0.8.22",
  "serde",
  "serde_json",
- "serde_tokenstream 0.2.3",
- "serde_yaml",
- "syn 2.0.118",
+ "syn 3.0.3",
+ "thiserror 2.0.18",
+ "typify",
+ "unicode-ident",
 ]
 
 [[package]]
@@ -3824,12 +3913,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "progenitor-macro"
+version = "0.16.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2eddb119cb80c48f5c0c03b9efa4e8b0d5419df6b65a91c7a938f29485c93255"
+dependencies = [
+ "openapiv3",
+ "proc-macro2",
+ "progenitor-impl 0.16.1",
+ "quote",
+ "schemars 0.8.22",
+ "serde",
+ "serde_json",
+ "serde_tokenstream 0.3.0",
+ "serde_yaml",
+ "syn 3.0.3",
+]
+
+[[package]]
 name = "propolis-api-types-versions"
 version = "0.0.0"
-source = "git+https://github.com/oxidecomputer/propolis?rev=3b60af56ed99c4497f02ac9fe014c76adfcf978b#3b60af56ed99c4497f02ac9fe014c76adfcf978b"
+source = "git+https://github.com/oxidecomputer/propolis?rev=12b00ba88d088e0c61b2d4d26f765fc83f6a76b8#12b00ba88d088e0c61b2d4d26f765fc83f6a76b8"
 dependencies = [
- "crucible-client-types 0.1.0 (git+https://github.com/oxidecomputer/crucible?rev=bd62980710dd3d6d3524aa7f6617127942b75002)",
- "propolis_types 0.0.0 (git+https://github.com/oxidecomputer/propolis?rev=3b60af56ed99c4497f02ac9fe014c76adfcf978b)",
+ "crucible-client-types",
+ "propolis_types 0.0.0 (git+https://github.com/oxidecomputer/propolis?rev=12b00ba88d088e0c61b2d4d26f765fc83f6a76b8)",
  "schemars 0.8.22",
  "serde",
  "thiserror 1.0.69",
@@ -3839,10 +3946,10 @@ dependencies = [
 [[package]]
 name = "propolis-api-types-versions"
 version = "0.0.0"
-source = "git+https://github.com/oxidecomputer/propolis?rev=5e201ec4185ccb9182cc6ffcb09fadd9deee24ca#5e201ec4185ccb9182cc6ffcb09fadd9deee24ca"
+source = "git+https://github.com/oxidecomputer/propolis?rev=3b60af56ed99c4497f02ac9fe014c76adfcf978b#3b60af56ed99c4497f02ac9fe014c76adfcf978b"
 dependencies = [
- "crucible-client-types 0.1.0 (git+https://github.com/oxidecomputer/crucible?rev=ad8a31742adc45e925e63443a5b43c8e30604022)",
- "propolis_types 0.0.0 (git+https://github.com/oxidecomputer/propolis?rev=5e201ec4185ccb9182cc6ffcb09fadd9deee24ca)",
+ "crucible-client-types",
+ "propolis_types 0.0.0 (git+https://github.com/oxidecomputer/propolis?rev=3b60af56ed99c4497f02ac9fe014c76adfcf978b)",
  "schemars 0.8.22",
  "serde",
  "thiserror 1.0.69",
@@ -3852,15 +3959,15 @@ dependencies = [
 [[package]]
 name = "propolis-client"
 version = "0.1.0"
-source = "git+https://github.com/oxidecomputer/propolis?rev=5e201ec4185ccb9182cc6ffcb09fadd9deee24ca#5e201ec4185ccb9182cc6ffcb09fadd9deee24ca"
+source = "git+https://github.com/oxidecomputer/propolis?rev=12b00ba88d088e0c61b2d4d26f765fc83f6a76b8#12b00ba88d088e0c61b2d4d26f765fc83f6a76b8"
 dependencies = [
  "async-trait",
  "base64 0.21.7",
- "crucible-client-types 0.1.0 (git+https://github.com/oxidecomputer/crucible?rev=ad8a31742adc45e925e63443a5b43c8e30604022)",
+ "crucible-client-types",
  "futures",
- "progenitor 0.14.0",
- "progenitor-client 0.14.0",
- "propolis-api-types-versions 0.0.0 (git+https://github.com/oxidecomputer/propolis?rev=5e201ec4185ccb9182cc6ffcb09fadd9deee24ca)",
+ "progenitor 0.15.1",
+ "progenitor-client 0.15.1",
+ "propolis-api-types-versions 0.0.0 (git+https://github.com/oxidecomputer/propolis?rev=12b00ba88d088e0c61b2d4d26f765fc83f6a76b8)",
  "rand 0.9.4",
  "reqwest",
  "schemars 0.8.22",
@@ -3878,14 +3985,14 @@ name = "propolis_api_types"
 version = "0.0.0"
 source = "git+https://github.com/oxidecomputer/propolis?rev=3b60af56ed99c4497f02ac9fe014c76adfcf978b#3b60af56ed99c4497f02ac9fe014c76adfcf978b"
 dependencies = [
- "crucible-client-types 0.1.0 (git+https://github.com/oxidecomputer/crucible?rev=bd62980710dd3d6d3524aa7f6617127942b75002)",
+ "crucible-client-types",
  "propolis-api-types-versions 0.0.0 (git+https://github.com/oxidecomputer/propolis?rev=3b60af56ed99c4497f02ac9fe014c76adfcf978b)",
 ]
 
 [[package]]
 name = "propolis_types"
 version = "0.0.0"
-source = "git+https://github.com/oxidecomputer/propolis?rev=3b60af56ed99c4497f02ac9fe014c76adfcf978b#3b60af56ed99c4497f02ac9fe014c76adfcf978b"
+source = "git+https://github.com/oxidecomputer/propolis?rev=12b00ba88d088e0c61b2d4d26f765fc83f6a76b8#12b00ba88d088e0c61b2d4d26f765fc83f6a76b8"
 dependencies = [
  "schemars 0.8.22",
  "serde",
@@ -3894,7 +4001,7 @@ dependencies = [
 [[package]]
 name = "propolis_types"
 version = "0.0.0"
-source = "git+https://github.com/oxidecomputer/propolis?rev=5e201ec4185ccb9182cc6ffcb09fadd9deee24ca#5e201ec4185ccb9182cc6ffcb09fadd9deee24ca"
+source = "git+https://github.com/oxidecomputer/propolis?rev=3b60af56ed99c4497f02ac9fe014c76adfcf978b#3b60af56ed99c4497f02ac9fe014c76adfcf978b"
 dependencies = [
  "schemars 0.8.22",
  "serde",
@@ -3954,7 +4061,7 @@ dependencies = [
  "quinn-udp",
  "rustc-hash",
  "rustls",
- "socket2",
+ "socket2 0.6.4",
  "thiserror 2.0.18",
  "tokio",
  "tracing",
@@ -3993,7 +4100,7 @@ dependencies = [
  "cfg_aliases",
  "libc",
  "once_cell",
- "socket2",
+ "socket2 0.6.4",
  "tracing",
  "windows-sys 0.60.2",
 ]
@@ -4228,16 +4335,6 @@ name = "regress"
 version = "0.10.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2057b2325e68a893284d1538021ab90279adac1139957ca2a74426c6f118fb48"
-dependencies = [
- "hashbrown 0.16.1",
- "memchr",
-]
-
-[[package]]
-name = "regress"
-version = "0.11.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "158a764437582235e3501f683b93a0a6f8d825d04a789dbe5ed30b8799b8908a"
 dependencies = [
  "hashbrown 0.16.1",
  "memchr",
@@ -5018,7 +5115,7 @@ dependencies = [
  "daft",
  "iddqd",
  "omicron-common",
- "omicron-uuid-kinds",
+ "omicron-uuid-kinds 0.1.0 (git+https://github.com/oxidecomputer/omicron?rev=77901ac4bb2d6e1ac6dd7380b3758129b73f69cd)",
  "omicron-workspace-hack",
  "oxnet",
  "schemars 0.8.22",
@@ -5055,7 +5152,7 @@ dependencies = [
  "omicron-generation-kinds",
  "omicron-ledger",
  "omicron-passwords",
- "omicron-uuid-kinds",
+ "omicron-uuid-kinds 0.1.0 (git+https://github.com/oxidecomputer/omicron?rev=77901ac4bb2d6e1ac6dd7380b3758129b73f69cd)",
  "omicron-workspace-hack",
  "oxnet",
  "propolis-api-types-versions 0.0.0 (git+https://github.com/oxidecomputer/propolis?rev=3b60af56ed99c4497f02ac9fe014c76adfcf978b)",
@@ -5244,6 +5341,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4a491bfc47dffa70a3c267bc379e9de9f4b0a7195e474a94498189b177f8d18c"
 dependencies = [
  "thiserror 1.0.69",
+]
+
+[[package]]
+name = "socket2"
+version = "0.5.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e22376abed350d73dd1cd119b57ffccad95b4e585a7cda43e286245ce23c0678"
+dependencies = [
+ "libc",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -5746,7 +5853,7 @@ dependencies = [
  "parking_lot",
  "pin-project-lite",
  "signal-hook-registry",
- "socket2",
+ "socket2 0.6.4",
  "tokio-macros",
  "windows-sys 0.61.2",
 ]
@@ -6010,7 +6117,7 @@ dependencies = [
  "derive_more",
  "gfss",
  "iddqd",
- "omicron-uuid-kinds",
+ "omicron-uuid-kinds 0.1.0 (git+https://github.com/oxidecomputer/omicron?rev=77901ac4bb2d6e1ac6dd7380b3758129b73f69cd)",
  "omicron-workspace-hack",
  "rand 0.9.4",
  "schemars 0.8.22",
@@ -6076,42 +6183,12 @@ checksum = "b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20"
 
 [[package]]
 name = "typify"
-version = "0.6.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bc0b89f47309feaeb23c4509c15c9a04234f7deccef6f96c3bfe95319819a304"
-dependencies = [
- "typify-impl 0.6.2",
- "typify-macro 0.6.2",
-]
-
-[[package]]
-name = "typify"
 version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "71187d2e983363e9a6ca884f7b061620bc6da4316902058e74bbc9d61c347696"
 dependencies = [
- "typify-impl 0.8.0",
- "typify-macro 0.8.0",
-]
-
-[[package]]
-name = "typify-impl"
-version = "0.6.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fa7b026f540b148b81043c720889dbb942b08659aa8a43f624ac4f04dbfc1861"
-dependencies = [
- "heck 0.5.0",
- "log",
- "proc-macro2",
- "quote",
- "regress 0.11.1",
- "schemars 0.8.22",
- "semver",
- "serde",
- "serde_json",
- "syn 2.0.118",
- "thiserror 2.0.18",
- "unicode-ident",
+ "typify-impl",
+ "typify-macro",
 ]
 
 [[package]]
@@ -6136,23 +6213,6 @@ dependencies = [
 
 [[package]]
 name = "typify-macro"
-version = "0.6.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "39ed96c57f06ae0839416b986921a98f18b220da63bbb243a8570a00c8492183"
-dependencies = [
- "proc-macro2",
- "quote",
- "schemars 0.8.22",
- "semver",
- "serde",
- "serde_json",
- "serde_tokenstream 0.2.3",
- "syn 2.0.118",
- "typify-impl 0.6.2",
-]
-
-[[package]]
-name = "typify-macro"
 version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b3a7f8d08ec85254fb8b383a6c66fe43b81f7f6b288fa71eb365f0867fc8f3a6"
@@ -6165,7 +6225,7 @@ dependencies = [
  "serde_json",
  "serde_tokenstream 0.3.0",
  "syn 3.0.3",
- "typify-impl 0.8.0",
+ "typify-impl",
 ]
 
 [[package]]
@@ -6366,19 +6426,23 @@ dependencies = [
  "anyhow",
  "attest-mock",
  "base64 0.22.1",
+ "blake3",
  "camino",
+ "camino-tempfile",
  "chrono",
  "clap",
+ "commtest",
  "crossterm",
  "expectorate",
  "flate2",
  "futures",
  "httptest",
+ "humantime",
  "indicatif",
  "indoc",
  "libc",
  "libfalcon",
- "oxide-client",
+ "oxide-client 0.1.0 (git+https://github.com/oxidecomputer/omicron?rev=77901ac4bb2d6e1ac6dd7380b3758129b73f69cd)",
  "oxnet",
  "propolis-client",
  "rack-init-config",
@@ -6419,6 +6483,7 @@ version = "0.9.0"
 dependencies = [
  "anyhow",
  "camino",
+ "camino-tempfile",
  "clap",
  "indoc",
  "libc",
@@ -6598,7 +6663,7 @@ version = "0.1.0"
 source = "git+https://github.com/oxidecomputer/omicron?rev=77901ac4bb2d6e1ac6dd7380b3758129b73f69cd#77901ac4bb2d6e1ac6dd7380b3758129b73f69cd"
 dependencies = [
  "iddqd",
- "omicron-uuid-kinds",
+ "omicron-uuid-kinds 0.1.0 (git+https://github.com/oxidecomputer/omicron?rev=77901ac4bb2d6e1ac6dd7380b3758129b73f69cd)",
  "omicron-workspace-hack",
  "oxnet",
  "progenitor 0.15.1",
@@ -6629,7 +6694,7 @@ dependencies = [
  "gateway-types-versions",
  "iddqd",
  "omicron-common",
- "omicron-uuid-kinds",
+ "omicron-uuid-kinds 0.1.0 (git+https://github.com/oxidecomputer/omicron?rev=77901ac4bb2d6e1ac6dd7380b3758129b73f69cd)",
  "omicron-workspace-hack",
  "oxnet",
  "schemars 0.8.22",
@@ -6965,6 +7030,17 @@ checksum = "32e45ad4206f6d2479085147f02bc2ef834ac85886624a23575ae137c8aa8156"
 dependencies = [
  "libc",
  "rustix 1.1.4",
+]
+
+[[package]]
+name = "xtask"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "camino",
+ "clap",
+ "sha2",
+ "toml 0.9.12+spec-1.1.0",
 ]
 
 [[package]]

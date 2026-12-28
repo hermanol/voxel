@@ -9,30 +9,37 @@ use anyhow::{Context, bail};
 use libfalcon::{NodeRef, cli::console};
 use voxel_config::{SledDesc, VoxelConfig};
 
-use crate::net::{ZLOGIN, resolve_external_ip, ssh_output, zlogin};
+use crate::net::{ZLOGIN, quoted_zlogin, resolve_external_ip, ssh_output};
 use crate::topo::{Topo, build_topo};
 
-/// `voxel host exec -c "<cmd>" <sled>` - run a command in a sled's global zone
-/// over ssh (the non-interactive `host login`) and print its output.
+/// Return the address `host login` and `host exec` SSH to.
+async fn host_ip(
+    cfg: &VoxelConfig,
+    topo: &Topo,
+    node: &str,
+) -> anyhow::Result<String> {
+    let n =
+        topo.node_ref(node).with_context(|| format!("no such node: {node}"))?;
+    resolve_external_ip(cfg, &topo.runner, node, n, topo.is_router(node))
+        .await
+        .with_context(|| {
+            format!("is the rack up? (`voxel serial {node}` for the console)")
+        })
+}
+
+/// `voxel host exec -c "<cmd>" <node>` - run a command in a sled's global zone
+/// or on a router over ssh (the non-interactive `host login`) and print its
+/// output.
 pub(crate) async fn cmd_host_exec(
     cfg: &VoxelConfig,
     name: &str,
-    sled: &str,
+    node: &str,
     command: &str,
 ) -> anyhow::Result<()> {
     let topo = build_topo(cfg, name)?;
-    let (_, n) = topo
-        .sleds
-        .iter()
-        .find(|(s, _)| s.name == sled)
-        .with_context(|| format!("no such sled: {sled}"))?;
-    let ip = resolve_external_ip(cfg, &topo.runner, sled, *n, false)
-        .await
-        .with_context(|| {
-            format!("is the rack up? (`voxel serial {sled}` for the console)")
-        })?;
+    let ip = host_ip(cfg, &topo, node).await?;
     let out = ssh_output(&ip, command).with_context(|| {
-        format!("couldn't ssh root@{ip} ({sled}) - is the rack up?")
+        format!("couldn't ssh root@{ip} ({node}) - is the rack up?")
     })?;
     print!("{out}");
     Ok(())
@@ -54,7 +61,7 @@ pub(crate) async fn cmd_tp_exec(
         .with_context(|| {
         format!("is the rack up? (`voxel serial {}` for the console)", s.name)
     })?;
-    let out = ssh_output(&ip, &zlogin(command)).with_context(|| {
+    let out = ssh_output(&ip, &quoted_zlogin(command)).with_context(|| {
         format!("couldn't reach oxz_switch on {} ({switch})", s.name)
     })?;
     print!("{out}");
@@ -76,7 +83,7 @@ pub(crate) async fn cmd_serial(
 
 /// Hand the terminal to `ssh root@<ip>` (optionally running a remote command),
 /// replacing this process - the pilot/captain access pattern.
-fn ssh_exec(ip: &str, remote: Option<&str>) -> anyhow::Result<()> {
+pub(crate) fn ssh_exec(ip: &str, remote: Option<&str>) -> anyhow::Result<()> {
     use std::os::unix::process::CommandExt;
     let mut c = std::process::Command::new("ssh");
     c.args(crate::net::EPHEMERAL_HOST_OPTS);
@@ -96,13 +103,25 @@ pub(crate) async fn cmd_host_ls(
     name: &str,
 ) -> anyhow::Result<()> {
     let topo = build_topo(cfg, name)?;
-    println!("{:<6}  {:<16}  ROLE", "NODE", "IP");
+    println!(
+        "{:<6}  {:<16}  {:<8}  {:<10}  SP",
+        "NODE", "IP", "ROLE", "PROPOLIS"
+    );
     for (s, n) in &topo.sleds {
-        let ip = resolve_external_ip(cfg, &topo.runner, &s.name, *n, false)
-            .await
-            .unwrap_or_else(|_| "(unknown)".into());
+        let state = crate::node::propolis_state(&s.name).await;
+        // No console on a powered off sled.
+        let ip = if state == "down" {
+            "-".to_string()
+        } else {
+            resolve_external_ip(cfg, &topo.runner, &s.name, *n, false)
+                .await
+                .unwrap_or_else(|_| "(unknown)".into())
+        };
         let role = if s.scrimlet { "scrimlet" } else { "gimlet" };
-        println!("{:<6}  {:<16}  {role}", s.name, ip);
+        // SP host power state, on an --emu rack.
+        let sp = crate::power::sp_state(cfg, s.rack, &s.name)
+            .unwrap_or_else(|| "-".into());
+        println!("{:<6}  {ip:<16}  {role:<8}  {state:<10}  {sp}", s.name);
     }
     Ok(())
 }
@@ -113,28 +132,10 @@ pub(crate) async fn cmd_host_login(
     node: &str,
 ) -> anyhow::Result<()> {
     let topo = build_topo(cfg, name)?;
-    // Routers accept the same root SSH login (the FRR image bakes in sshd with
-    // the operator key), so `host login` covers them too.
-    let (n, is_router) = topo
-        .sleds
-        .iter()
-        .find(|(s, _)| s.name == node)
-        .map(|(_, n)| (*n, false))
-        .or_else(|| {
-            topo.routers
-                .iter()
-                .find(|(r, _)| r == node)
-                .map(|(_, n)| (*n, true))
-        })
-        .with_context(|| format!("no such node: {node}"))?;
-    let ip = resolve_external_ip(cfg, &topo.runner, node, n, is_router)
-        .await
-        .with_context(|| {
-        format!("is the rack up? (`voxel serial {node}` for the console)")
-    })?;
+    let ip = host_ip(cfg, &topo, node).await?;
     eprintln!(
         "[voxel] ssh root@{ip}  ({node} {})",
-        if is_router { "router" } else { "global zone" }
+        if topo.is_router(node) { "router" } else { "global zone" }
     );
     ssh_exec(&ip, None)
 }
@@ -235,4 +236,45 @@ pub(crate) async fn cmd_tp_login(
     })?;
     eprintln!("[voxel] ssh root@{ip} -> {ZLOGIN}  ({} {switch})", s.name);
     ssh_exec(&ip, Some(ZLOGIN))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use libfalcon::Runner;
+    use voxel_config::config::ExternalMode;
+
+    #[tokio::test]
+    async fn host_ip_finds_sleds_and_routers() {
+        let mut cfg = VoxelConfig::default();
+        cfg.external.mode = ExternalMode::Isolated;
+
+        let mut runner = Runner::new("test");
+        let sleds = cfg
+            .sleds()
+            .into_iter()
+            .map(|s| {
+                let n = runner.node(&s.name, "img", 1, 1);
+                (s, n)
+            })
+            .collect();
+        let routers = cfg
+            .topology
+            .routers
+            .iter()
+            .map(|r| (r.clone(), runner.node(r, "img", 1, 1)))
+            .collect();
+        let topo = Topo { runner, sleds, routers };
+
+        for (s, _) in &topo.sleds {
+            assert!(host_ip(&cfg, &topo, &s.name).await.is_ok());
+            assert!(!topo.is_router(&s.name));
+        }
+        for (r, _) in &topo.routers {
+            assert!(host_ip(&cfg, &topo, r).await.is_ok());
+            assert!(topo.is_router(r));
+        }
+
+        assert!(host_ip(&cfg, &topo, "other_node").await.is_err());
+    }
 }

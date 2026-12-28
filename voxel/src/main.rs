@@ -17,35 +17,42 @@
 //! startup that anchors voxel to its project root; the commands themselves live
 //! in the topic modules below.
 
-use anyhow::{Context, Error};
+use anyhow::{Context, Error, bail};
 use camino::{Utf8Path, Utf8PathBuf};
 use clap::{Parser, Subcommand};
 use std::fs;
 use voxel_config::VoxelConfig;
 
 mod access;
+mod builder;
 mod commission;
 mod commtest;
 mod config_cmd;
 mod cpbuild;
 mod disks;
+mod heading;
 mod image;
 mod imagebuild;
 mod isolated_external;
 mod multirack_join;
 mod net;
 mod network;
+mod node;
+mod permslip;
+mod power;
 mod rack;
 mod repocmd;
 mod rss;
 mod rss_request;
 mod sp_cmd;
 mod sp_host;
+mod ssh_keys;
 mod topo;
 mod tufrepo;
 #[cfg(feature = "tui")]
 mod tui;
 mod util;
+mod zfs;
 
 #[derive(Parser)]
 #[command(
@@ -58,7 +65,7 @@ struct Cli {
     #[arg(long, global = true, env = "VOXEL_CONFIG", value_parser = abs_path)]
     config: Option<Utf8PathBuf>,
 
-    /// Project root that cargo-bay/ and .falcon/ live under.
+    /// Root that cargo-bay/, .falcon/ and image-build/ live under.
     #[arg(long, global = true, env = "VOXEL_WORKDIR", value_parser = abs_path)]
     workdir: Option<Utf8PathBuf>,
 
@@ -115,6 +122,22 @@ enum Cmd {
         /// release it is not running, so say so wherever that is claimed.
         #[arg(long, value_name = "DIR", value_parser = abs_path)]
         sp_firmware: Option<Utf8PathBuf>,
+    },
+    /// Set course for omicron REV: build whatever images are missing (frr,
+    /// builder, `voxel-cp-<rev>` in the builder), point `image.cp` at it,
+    /// `launch --emu`, `status` and `commtest`. Steps already done are
+    /// skipped. Without `engage`, print the plan.
+    Heading {
+        /// omicron commit sha.
+        rev: String,
+        #[command(subcommand)]
+        engage: Option<HeadingCmd>,
+    },
+    /// A persistent omicron build host: build cp images in-guest with no
+    /// toolchain on the host, and iterate on an omicron tree between builds.
+    Builder {
+        #[command(subcommand)]
+        cmd: BuilderCmd,
     },
     /// (debug) Print the typed commission rack-setup config body as JSON.
     #[command(hide = true)]
@@ -178,18 +201,9 @@ enum Cmd {
     /// supplied, defaults to `run`; voxel supplies the rack API and a test IP
     /// pool unless those are explicitly overridden.
     Commtest {
-        /// Omicron commit/tag to test, or `main` for the latest upstream.
-        /// Omit to use the commit encoded in the configured control-plane image.
-        #[arg(value_name = "COMMIT")]
-        reference: Option<String>,
-
-        /// Use an existing Omicron checkout without fetching or changing it.
-        #[arg(
-            long,
-            value_name = "PATH",
-            conflicts_with = "reference",
-            value_parser = abs_path
-        )]
+        /// Build and run this Omicron checkout's commtest as-is instead of
+        /// the built-in one (for versions it lacks, such as multicast).
+        #[arg(long, value_name = "PATH", value_parser = abs_path)]
         source: Option<Utf8PathBuf>,
 
         /// Rack to target (1-based).
@@ -208,15 +222,34 @@ enum Cmd {
         #[arg(long)]
         no_build: bool,
 
-        /// Permit running with effective uid 0. Build artifacts and reports
-        /// under the build root become root-owned, which later unprivileged
-        /// runs may trip over.
-        #[arg(long)]
-        allow_root: bool,
-
         /// Arguments passed to Omicron commtest (place them after `--`).
         #[arg(last = true, allow_hyphen_values = true)]
         args: Vec<String>,
+    },
+    /// (internal) Omicron's commtest library, run by `voxel commtest` as a
+    /// child so its output can be mirrored. Arguments after `--` are
+    /// commtest's own.
+    #[command(hide = true)]
+    CommtestExec {
+        /// Resolve HOST to IP in commtest's HTTP clients instead of asking the
+        /// system resolver. The URL's port is kept.
+        #[arg(long, value_name = "HOST=IP")]
+        resolve: Option<String>,
+        /// PEM CA certificate commtest's HTTP clients trust for the API.
+        #[arg(long, value_name = "FILE")]
+        cacert: Option<Utf8PathBuf>,
+        #[arg(last = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum HeadingCmd {
+    /// Make it so. Needs root (`pfexec`).
+    Engage {
+        /// Discard uncommitted changes in the builder's omicron checkout.
+        #[arg(long)]
+        force: bool,
     },
 }
 
@@ -243,6 +276,82 @@ enum ConfigCmd {
     Load {
         #[arg(value_parser = abs_path)]
         file: Utf8PathBuf,
+    },
+}
+
+#[derive(Subcommand)]
+enum BuilderCmd {
+    /// Boot the builder for an omicron commit and check it out. Its first
+    /// `up` copies the most recently used builder's disk (warm caches), or
+    /// clones the builder image if there is none; later ones reuse the disk.
+    Up {
+        /// omicron commit sha; names the builder by its first 7 digits.
+        rev: String,
+        /// Discard uncommitted changes in the checkout.
+        #[arg(long)]
+        force: bool,
+        /// Discard the existing disk and start from the builder image again.
+        #[arg(long)]
+        fresh: bool,
+        /// With --fresh: don't prompt for confirmation.
+        #[arg(long, requires = "fresh")]
+        yes: bool,
+    },
+    /// Halt a builder. The disk is kept unless --destroy.
+    Down {
+        /// The builder's omicron sha; optional if only one is up.
+        rev: Option<String>,
+        /// Destroy the disk and its snapshots too.
+        #[arg(long)]
+        destroy: bool,
+        /// With --destroy: don't prompt for confirmation.
+        #[arg(long, requires = "destroy")]
+        yes: bool,
+    },
+    /// List the builders, or show one's state, checkout and snapshots.
+    Status {
+        /// The builder's omicron sha.
+        rev: Option<String>,
+    },
+    /// Open a root shell in a builder.
+    Login {
+        /// The builder's omicron sha; optional if only one is up.
+        rev: Option<String>,
+    },
+    /// Push a local omicron checkout into a builder's (target/ and out/
+    /// are left alone).
+    Sync {
+        /// The omicron checkout to push.
+        #[arg(value_parser = abs_path)]
+        dir: Utf8PathBuf,
+        /// The builder's omicron sha; optional if only one is up.
+        #[arg(long)]
+        rev: Option<String>,
+    },
+    /// Build and package omicron in a builder, then bake `voxel-cp-<label>`.
+    Build {
+        /// The builder's omicron sha; optional if only one is up.
+        rev: Option<String>,
+        /// Image label; the image is named `voxel-cp-<label>`. Defaults to
+        /// the builder's sha. (Not `--name`: that is the global rack name.)
+        #[arg(long)]
+        label: Option<String>,
+    },
+    /// Snapshot a builder disk.
+    Snap {
+        /// Snapshot label.
+        label: String,
+        /// The builder's omicron sha; optional if only one is up.
+        #[arg(long)]
+        rev: Option<String>,
+    },
+    /// Roll a builder disk back to a snapshot (requires down).
+    Restore {
+        /// Snapshot label.
+        label: String,
+        /// The builder's omicron sha; optional if there is one builder.
+        #[arg(long)]
+        rev: Option<String>,
     },
 }
 
@@ -309,11 +418,25 @@ enum ImageCmd {
         #[arg(long)]
         yes: bool,
     },
+    /// Tear down a leftover image-build VM (from a `create*` run that was
+    /// killed before cleaning up): its propolis, vnic and disk. Built images
+    /// are not touched. The next `create*` also does this on its own.
+    Clean,
     /// Build a `voxel-frr` customer-router image.
     CreateFrr {
         /// Image label; the image is named `voxel-frr-<version>`.
         #[arg(default_value = "proto")]
         version: String,
+    },
+    /// Build a `voxel-builder` image: an omicron build host with git, rustup
+    /// and omicron's builder prerequisites.
+    CreateBuilder {
+        /// Image label; the image is named `voxel-builder-<version>`.
+        #[arg(default_value = "proto")]
+        version: String,
+        /// omicron rev to check out in the image (default: voxel's pinned rev).
+        #[arg(long)]
+        omicron: Option<String>,
     },
 }
 
@@ -481,6 +604,14 @@ enum SpCmd {
         #[arg(long, default_value = "switch0")]
         switch: String,
     },
+    /// Internal: the `svc:/oxide/voxel-power` SMF method. Syncs sled power to
+    /// the SPs' host power bridges.
+    #[command(hide = true)]
+    Watch {
+        /// Follow one rack instead of all of them.
+        #[arg(long)]
+        rack: Option<usize>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -492,15 +623,22 @@ enum HostCmd {
         #[arg(default_value = "g0")]
         node: String,
     },
-    /// Run a command in a sled's global zone: `voxel host exec -c "svcs -x" g1`.
+    /// Run a command in a sled's global zone or on a router:
+    /// `voxel host exec -c "svcs -x" g1`.
     Exec {
         /// Command to run (quote multi-word commands).
         #[arg(short = 'c', long = "command")]
         command: String,
-        /// Target sled (g0, g1, ...).
+        /// Target sled or router (g0, g1, ..., cr1, ...).
         #[arg(default_value = "g0")]
-        sled: String,
+        node: String,
     },
+    /// Power a node off at the hypervisor: `voxel host off g1`.
+    Off { node: String },
+    /// Power a node back on from its captured instance.
+    On { node: String },
+    /// Reset a node (a propolis reboot).
+    Reset { node: String },
 }
 
 #[derive(Subcommand)]
@@ -685,21 +823,37 @@ fn resolve_falcon_env(cli: &Cli, cfg: Option<&VoxelConfig>) {
     }
 }
 
-/// `chdir` to the project root so the CWD-relative `cargo-bay/` and `.falcon/`
-/// resolve correctly no matter where voxel was invoked from (e.g. `/usr/bin`).
+/// `chdir` to the project root. `cargo-bay/`, `.falcon/` and `image-build/`
+/// are CWD-relative and must resolve from any invocation directory.
 /// Root: `--workdir`/`$VOXEL_WORKDIR` > `[falcon].workdir` > the discovered
-/// `voxel.toml`'s directory. No-op if the chosen root isn't a directory.
+/// `voxel.toml`'s directory.
+///
+/// An explicit workdir (flag, env or config) that is not a directory is an
+/// error. Falling back to the invocation directory would scatter a rack's
+/// state wherever voxel happened to be run. Only the implicit config-dir
+/// default is skipped when absent.
 fn anchor_workdir(
     cli: &Cli,
     cfg: Option<&VoxelConfig>,
     config_path: &Utf8Path,
 ) -> anyhow::Result<()> {
-    let root = cli
-        .workdir
-        .clone()
-        .or_else(|| {
-            cfg.and_then(|c| c.falcon.workdir.clone()).map(Utf8PathBuf::from)
-        })
+    let explicit =
+        cli.workdir.clone().map(|p| (p, "--workdir/$VOXEL_WORKDIR")).or_else(
+            || {
+                cfg.and_then(|c| c.falcon.workdir.clone())
+                    .map(|p| (Utf8PathBuf::from(p), "falcon.workdir"))
+            },
+        );
+    if let Some((root, source)) = &explicit
+        && !root.is_dir()
+    {
+        bail!(
+            "workdir {root} (from {source}) does not exist; create it \
+             (`mkdir -p {root}`) or point {source} at an existing directory"
+        );
+    }
+    let root = explicit
+        .map(|(p, _)| p)
         .or_else(|| config_path.parent().map(Utf8Path::to_path_buf));
     if let Some(root) = root
         && root.is_dir()
@@ -772,7 +926,12 @@ async fn main() -> Result<(), Error> {
         Err(_) => None,
     };
     resolve_falcon_env(&cli, cfg.as_ref());
-    anchor_workdir(&cli, cfg.as_ref(), &config_path)?;
+    // `voxel config` stays usable with a bad workdir, so it can be fixed.
+    if let Err(e) = anchor_workdir(&cli, cfg.as_ref(), &config_path)
+        && !matches!(cli.cmd, Cmd::Config { .. })
+    {
+        return Err(e);
+    }
     match &cli.cmd {
         #[cfg(feature = "tui")]
         Cmd::Tui { cmd } => {
@@ -795,8 +954,22 @@ async fn main() -> Result<(), Error> {
                 emu: *emu,
                 init_rss: *init_rss,
                 sp_firmware: sp_firmware.as_deref(),
+                config_path: &config_path,
             };
             rack::cmd_launch(&load_config(&config_path)?, &cli.name, opts).await
+        }
+        Cmd::Heading { rev, engage } => {
+            heading::run(heading::Opts {
+                config_path: &config_path,
+                name: &cli.name,
+                rev,
+                engage: engage.is_some(),
+                force: matches!(
+                    engage,
+                    Some(HeadingCmd::Engage { force: true })
+                ),
+            })
+            .await
         }
         Cmd::CommissionDryrun { rack } => {
             commission::dryrun(&load_config(&config_path)?, *rack)
@@ -816,32 +989,23 @@ async fn main() -> Result<(), Error> {
         Cmd::Status => {
             rack::cmd_status(&load_config(&config_path)?, &cli.name).await
         }
-        Cmd::Commtest {
-            reference,
-            source,
-            rack,
-            api,
-            traffic,
-            no_build,
-            allow_root,
-            args,
-        } => commtest::run(
-            &load_config(&config_path)?,
-            commtest::Options {
-                // clap rejects <COMMIT> together with --source (conflicts_with).
-                source: match (source.as_deref(), reference.as_deref()) {
-                    (Some(path), _) => commtest::Source::Local(path),
-                    (None, Some(r)) => commtest::Source::Reference(r),
-                    (None, None) => commtest::Source::Image,
+        Cmd::Commtest { source, rack, api, traffic, no_build, args } => {
+            commtest::run(
+                &load_config(&config_path)?,
+                commtest::Options {
+                    config_path: &config_path,
+                    source: source.as_deref(),
+                    rack: *rack,
+                    api_override: api.as_deref(),
+                    traffic: *traffic,
+                    no_build: *no_build,
+                    passthrough: args,
                 },
-                rack: *rack,
-                api_override: api.as_deref(),
-                traffic: *traffic,
-                no_build: *no_build,
-                allow_root: *allow_root,
-                passthrough: args,
-            },
-        ),
+            )
+        }
+        Cmd::CommtestExec { resolve, cacert, args } => {
+            commtest::exec(resolve.as_deref(), cacert.as_deref(), args).await
+        }
         Cmd::Config { cmd } => config_cmd::cmd_config(&config_path, cmd),
         Cmd::Image { cmd } => match cmd {
             ImageCmd::Create { commit, src, from_tuf, sled_agent } => {
@@ -852,6 +1016,8 @@ async fn main() -> Result<(), Error> {
                     sled_agent.as_deref(),
                     &image::falcon_dataset(),
                     cfg.as_ref().map(|c| &c.external),
+                    cfg.as_ref()
+                        .and_then(|c| c.falcon.propolis_binary.as_deref()),
                 )
                 .await
             }
@@ -860,6 +1026,29 @@ async fn main() -> Result<(), Error> {
                     version,
                     &image::falcon_dataset(),
                     cfg.as_ref().map(|c| &c.external),
+                    cfg.as_ref()
+                        .and_then(|c| c.falcon.propolis_binary.as_deref()),
+                )
+                .await
+            }
+            ImageCmd::Clean => imagebuild::clean(&image::falcon_dataset()),
+            ImageCmd::CreateBuilder { version, omicron } => {
+                let rev = match omicron.as_deref() {
+                    Some(r) => r,
+                    None if !cpbuild::PINNED_OMICRON_REV.is_empty() => {
+                        cpbuild::PINNED_OMICRON_REV
+                    }
+                    None => {
+                        bail!("voxel has no pinned omicron; pass --omicron")
+                    }
+                };
+                imagebuild::create_builder(
+                    version,
+                    &image::falcon_dataset(),
+                    cfg.as_ref().map(|c| &c.external),
+                    rev,
+                    cfg.as_ref()
+                        .and_then(|c| c.falcon.propolis_binary.as_deref()),
                 )
                 .await
             }
@@ -868,6 +1057,35 @@ async fn main() -> Result<(), Error> {
                 cfg.as_ref().map(|c| c.image.cp_image()),
             ),
         },
+        Cmd::Builder { cmd } => {
+            use builder::Builder;
+            let cfg = load_config(&config_path)?;
+            let pick = |rev: &Option<String>| {
+                Builder::pick(cfg.clone(), rev.as_deref())
+            };
+            match cmd {
+                BuilderCmd::Up { rev, force, fresh, yes } => {
+                    Builder::new(cfg.clone(), rev)?
+                        .up(*force, *fresh, *yes)
+                        .await
+                }
+                BuilderCmd::Down { rev, destroy, yes } => {
+                    pick(rev)?.down(*destroy, *yes).await
+                }
+                BuilderCmd::Status { rev: None } => Builder::list(&cfg),
+                BuilderCmd::Status { rev } => pick(rev)?.status(),
+                BuilderCmd::Login { rev } => pick(rev)?.login(),
+                BuilderCmd::Sync { dir, rev } => pick(rev)?.sync(dir),
+                BuilderCmd::Build { rev, label } => {
+                    let b = pick(rev)?;
+                    let label =
+                        label.clone().unwrap_or_else(|| b.key().to_string());
+                    b.build(&label, false).await
+                }
+                BuilderCmd::Snap { label, rev } => pick(rev)?.snap(label).await,
+                BuilderCmd::Restore { label, rev } => pick(rev)?.restore(label),
+            }
+        }
         Cmd::Network { cmd } => match cmd {
             NetworkCmd::Show => network::show(&load_config(&config_path)?),
             NetworkCmd::LinkUp { switch, port, speed, fec } => {
@@ -931,14 +1149,29 @@ async fn main() -> Result<(), Error> {
                 )
                 .await
             }
-            HostCmd::Exec { command, sled } => {
+            HostCmd::Exec { command, node } => {
                 access::cmd_host_exec(
                     &load_config(&config_path)?,
                     &cli.name,
-                    sled,
+                    node,
                     command,
                 )
                 .await
+            }
+            HostCmd::Off { node } => {
+                let cfg = load_config(&config_path)?;
+                node::cmd_host_power(&cfg, &cli.name, node, node::Power::Off)
+                    .await
+            }
+            HostCmd::On { node } => {
+                let cfg = load_config(&config_path)?;
+                node::cmd_host_power(&cfg, &cli.name, node, node::Power::On)
+                    .await
+            }
+            HostCmd::Reset { node } => {
+                let cfg = load_config(&config_path)?;
+                node::cmd_host_power(&cfg, &cli.name, node, node::Power::Reset)
+                    .await
             }
         },
         Cmd::Tp { cmd } => match cmd {
@@ -979,6 +1212,68 @@ async fn main() -> Result<(), Error> {
 #[cfg(test)]
 mod tests {
     use super::find_omicron_checkout;
+
+    #[test]
+    fn builder_takes_a_rev() {
+        use super::{BuilderCmd, Cli, Cmd};
+        use clap::Parser;
+        let parse = |args: &[&str]| {
+            let mut v = vec!["voxel", "builder"];
+            v.extend_from_slice(args);
+            match Cli::try_parse_from(v).map(|c| c.cmd) {
+                Ok(Cmd::Builder { cmd }) => Ok(cmd),
+                Ok(_) => panic!("not a builder command"),
+                Err(e) => Err(e),
+            }
+        };
+        assert!(parse(&["up"]).is_err());
+        assert!(matches!(
+            parse(&["up", "5ce2b2c", "--force"]).unwrap(),
+            BuilderCmd::Up { ref rev, force: true, .. } if rev == "5ce2b2c"
+        ));
+        assert!(matches!(
+            parse(&["down"]).unwrap(),
+            BuilderCmd::Down { rev: None, .. }
+        ));
+        assert!(matches!(
+            parse(&["build", "5ce2b2c"]).unwrap(),
+            BuilderCmd::Build { rev: Some(_), label: None }
+        ));
+        assert!(matches!(
+            parse(&["snap", "before", "--rev", "5ce2b2c"]).unwrap(),
+            BuilderCmd::Snap { ref label, rev: Some(_) } if label == "before"
+        ));
+    }
+
+    #[test]
+    fn heading_parses_rev_then_engage() {
+        use clap::Parser;
+        let cli = super::Cli::try_parse_from([
+            "voxel", "heading", "5ce2b2c", "engage",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.cmd,
+            super::Cmd::Heading {
+                ref rev,
+                engage: Some(super::HeadingCmd::Engage { force: false }),
+            } if rev == "5ce2b2c"
+        ));
+        let cli = super::Cli::try_parse_from([
+            "voxel", "heading", "5ce2b2c", "engage", "--force",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.cmd,
+            super::Cmd::Heading {
+                engage: Some(super::HeadingCmd::Engage { force: true }),
+                ..
+            }
+        ));
+        let cli = super::Cli::try_parse_from(["voxel", "heading", "5ce2b2c"])
+            .unwrap();
+        assert!(matches!(cli.cmd, super::Cmd::Heading { engage: None, .. }));
+    }
 
     #[test]
     fn checkout_lookup_matches_short_and_full_shas() {
