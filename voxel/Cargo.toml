@@ -13,7 +13,7 @@ path = "src/main.rs"
 [features]
 # `voxel tui`. Building without it leaves the CLI and drops the terminal UI's
 # dependencies.
-tui = ["dep:tokio-util", "dep:ratatui", "dep:crossterm", "dep:chrono"]
+tui = ["dep:tokio-util", "dep:ratatui", "dep:crossterm", "dep:chrono", "dep:oxide-client"]
 
 [dependencies]
 tokio.workspace = true
@@ -37,6 +37,7 @@ rack-init-config.workspace = true
 wicketd-commission-types-versions.workspace = true
 wicketd-commission-client.workspace = true
 sled-agent-types.workspace = true
+oxide-client = { workspace = true, optional = true }
 # Reshape the generated config-rss.toml into wicketd's RSS config JSON for
 # `launch --wicket-setup` (drive setup through wicketd).
 toml = "0.9"
@@ -54,7 +55,7 @@ zip = { version = "4.6", default-features = false, features = ["deflate-flate2"]
 # (oxidecomputer/omicron branch ry/commtest-as-a-library). Repin to the
 # workspace rev once that rev includes it.
 commtest = { git = "https://github.com/oxidecomputer/omicron", rev = "a4b60a0bb04292981492339ab2d2e2f618759cbc" }
-reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
+reqwest.workspace = true
 # Fetch prebuilt binaries (sp-emu, faux-mgs) from buildomat: sha256 verified
 # against the published digest, progress bar while streaming.
 sha2 = "0.10"
@@ -64,7 +65,7 @@ base64 = "0.22"
 blake3 = "1"
 indicatif = "0.18"
 libc = "0.2"
-chrono = { version = "0.4", optional = true }
+chrono = { version = "0.4", features = ["serde"], optional = true }
 
 # Sprockets/trust-quorum test keys - generated at launch (replaces a4x2's
 # pre-generated per-sled sprockets material that prep.sh used to rsync in).
@@ -74,4 +75,5 @@ sprockets-tls-test-utils.workspace = true
 [dev-dependencies]
 camino-tempfile.workspace = true
 expectorate.workspace = true
+httptest.workspace = true
 tempfile.workspace = true
