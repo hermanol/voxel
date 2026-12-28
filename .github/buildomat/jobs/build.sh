@@ -80,9 +80,11 @@ set -o xtrace
 banner "check"
 cargo fmt -- --check
 cargo clippy --all-targets -- --deny warnings
+cargo clippy --all-targets --features voxel/tui -- --deny warnings
 
 banner "test"
 cargo test
+cargo test --features voxel/tui
 
 # Everything published comes from `cargo xtask dist`, so a developer's
 # local archive and CI's are built the same way.

@@ -19,7 +19,8 @@ generation.
   roles).
 
 See [`docs/parameters.md`](docs/parameters.md) for the `voxel.toml` reference,
-there are a LOT of tuning knobs.
+there are a LOT of tuning knobs. Terminal-interface operators should also see
+the [`voxel tui` guide](docs/voxel-tui.md).
 
 ## Installing from CI
 
