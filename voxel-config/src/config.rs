@@ -67,6 +67,33 @@ pub struct VoxelConfig {
     /// doesn't grow a section the operator never set.
     #[serde(default, skip_serializing_if = "External::is_default")]
     pub external: External,
+    /// Omitted from serialized output while untouched, like `external`.
+    #[serde(default, skip_serializing_if = "Builder::is_default")]
+    pub builder: Builder,
+}
+
+/// `voxel builder`, the persistent omicron build host.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Builder {
+    /// Full builder image name. None -> `voxel-builder-<image.version>`.
+    pub image: Option<String>,
+    pub memory_gb: u64,
+    pub cores: u8,
+    /// The builder disk's volsize. The omicron target dir lives on it.
+    pub disk_gb: u64,
+}
+
+impl Default for Builder {
+    fn default() -> Self {
+        Self { image: None, memory_gb: 32, cores: 8, disk_gb: 80 }
+    }
+}
+
+impl Builder {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 /// Provisioning mode for the nodes' external (host-LAN) links.
@@ -216,9 +243,21 @@ pub struct Falcon {
     /// is set (`Runner::set_propolis_binary`), the equivalent of a4x2's
     /// `FALCON_PROPOLIS_BINARY`.
     ///
-    /// Applies to rack nodes only. The image-build VM keeps falcon's own
-    /// binary.
+    /// Applies to rack nodes and the image-build VM alike.
     pub propolis_binary: Option<String>,
+    /// An SSH public key (as a file path) staged into every node's cargo-bay as
+    /// `root_authorized_keys`, which voxel-init syncs into the root's
+    /// `authorized_keys` file.
+    ///
+    /// This allows for the use of `ssh root@<node>` to authenticate by key
+    /// instead of the empty password.
+    ///
+    /// If `None`, it pulls the first of `~/.ssh/id_ed25519.pub`,
+    /// `id_ecdsa.pub`, `id_rsa.pub` files that may exist. The file's content
+    /// is validated as a public key before staging.
+    ///
+    /// Set to `""` to turn this option off.
+    pub ssh_pubkey: Option<String>,
 }
 
 /// The binaries voxel stages to run an `--emu` rack's SP fleet. Firmware does
@@ -246,6 +285,14 @@ impl VoxelConfig {
     /// Render this config as voxel.toml (what config show prints / seeds).
     pub fn to_toml(&self) -> String {
         toml::to_string_pretty(self).expect("VoxelConfig serializes")
+    }
+
+    /// The builder image a `voxel builder up` boots from.
+    pub fn builder_image(&self) -> String {
+        self.builder
+            .image
+            .clone()
+            .unwrap_or_else(|| format!("voxel-builder-{}", self.image.version))
     }
 
     /// The computed sled set.
@@ -1149,6 +1196,28 @@ pub fn set(doc_text: &str, key: &str, value: &str) -> Result<String, String> {
 mod tests {
     use super::*;
     use indoc::{formatdoc, indoc};
+
+    #[test]
+    fn ssh_pubkey_defaults_unset_and_round_trips_empty() {
+        let cfg = VoxelConfig::from_toml("").unwrap();
+        assert_eq!(cfg.falcon.ssh_pubkey, None);
+
+        let text = set("", "falcon.ssh_pubkey", "").unwrap();
+        let cfg = VoxelConfig::from_toml(&text).unwrap();
+        assert_eq!(cfg.falcon.ssh_pubkey.as_deref(), Some(""));
+        assert_eq!(VoxelConfig::from_toml(&cfg.to_toml()).unwrap(), cfg);
+        assert_eq!(
+            get(&text, "falcon.ssh_pubkey").unwrap().as_deref(),
+            Some("\"\"")
+        );
+
+        let text =
+            set(&text, "falcon.ssh_pubkey", "~/.ssh/id_rsa.pub").unwrap();
+        assert_eq!(
+            VoxelConfig::from_toml(&text).unwrap().falcon.ssh_pubkey.as_deref(),
+            Some("~/.ssh/id_rsa.pub")
+        );
+    }
 
     #[test]
     fn get_reads_dotted_keys() {
