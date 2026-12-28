@@ -6368,6 +6368,7 @@ dependencies = [
  "blake3",
  "camino",
  "camino-tempfile",
+ "chrono",
  "clap",
  "commtest",
  "crossterm",
